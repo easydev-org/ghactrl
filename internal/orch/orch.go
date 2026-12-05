@@ -44,15 +44,28 @@ type Config struct {
 	ChildMaxRuntime int    // seconds each child self-exits after (0 => 300)
 	CollectDir      string // default dir to save collected files
 
-	// Mode picks where the public wss:// comes from:
-	//   "quick" (default) - embed a relay and expose it through a cloudflared QUICK TUNNEL (random
-	//                       domain, no account). Good for short tasks.
-	//   "relay"           - embed a relay but advertise a FIXED public address (PublicAddr) fronted by
-	//                       an existing proxy / named tunnel / dedicated relay. A stable address lets an
-	//                       agent reconnect to the SAME url after a drop, which long tasks need.
+	// Mode picks WHERE THE RELAY LIVES - the one thing that differs between the architectures:
+	//
+	//   "quick" (default) - the relay is EMBEDDED in this process and exposed through a cloudflared
+	//                       QUICK TUNNEL (random domain, no account). Self-contained, per-run; good
+	//                       for short tasks and any number of concurrent orchestration jobs (each gets
+	//                       its own random domain).
+	//
+	//   "external"        - the relay is a SEPARATE, long-lived server (the dedicated ghactrl-server).
+	//                       orchd embeds no relay and starts no tunnel: it just talks to that server for
+	//                       /secret, /agents and the operator websocket, and gives children the
+	//                       server's fixed wss://. MANY orchd instances can share one server, isolated
+	//                       by jobname - the old architecture, still fully supported.
+	//
+	//   "embedded"        - the relay is embedded here but advertised at a FIXED address (PublicAddr)
+	//                       that an external proxy fronts. (Kept for completeness; needs a stable proxy.)
+	//
+	// The orchestration itself (spawn / run / cancel / artifacts) is identical in every mode: it only
+	// talks to `base`, which points at the local or the remote relay.
 	Mode       string
-	PublicAddr string // for Mode=="relay": the fixed wss://.../ws children dial (required)
-	RelayAddr  string // listen address for the embedded relay ("" => 127.0.0.1:<random>)
+	PublicAddr string // external: the remote relay's fixed wss://.../ws; embedded: this one's fixed wss
+	RelayBase  string // external: the remote relay's http(s) base for /secret, /agents, /ws (required)
+	RelayAddr  string // quick/embedded: listen address for the embedded relay ("" => 127.0.0.1:<random>)
 }
 
 // Server is a running orchestration host: relay + tunnel + control API + child registry.
@@ -102,24 +115,36 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.CollectDir = "artifacts"
 	}
 
-	// Bind the embedded relay. In relay mode a fixed -relay address lets an external proxy (Caddy, a
-	// named tunnel, ...) front it at a stable public URL; otherwise a random loopback port is used.
+	// external: no embedded relay at all - the whole control surface is the remote relay server.
+	if cfg.Mode == "external" {
+		if cfg.RelayBase == "" || cfg.PublicAddr == "" {
+			return nil, fmt.Errorf("mode=external needs RelayBase (http base) and PublicAddr (wss url)")
+		}
+		base := strings.TrimRight(cfg.RelayBase, "/")
+		s := &Server{cfg: cfg, tunnelURL: cfg.PublicAddr, base: base, children: map[string]*Child{}}
+		// sanity: the remote relay must be up
+		if err := waitHTTP(base+"/healthz", 10*time.Second); err != nil {
+			return nil, fmt.Errorf("remote relay not reachable at %s: %w", base, err)
+		}
+		log.Printf("orch: mode=external remote relay %s, public %s", base, cfg.PublicAddr)
+		return s, nil
+	}
+
+	// quick / embedded: the relay lives in THIS process.
 	listen := cfg.RelayAddr
 	port := 0
 	if listen == "" {
 		port = freePort()
 		listen = fmt.Sprintf("127.0.0.1:%d", port)
-	} else {
-		_, pstr, _ := net.SplitHostPort(listen)
-		if p, err := strconv.Atoi(pstr); err == nil {
+	} else if _, pstr, err := net.SplitHostPort(listen); err == nil {
+		if p, e := strconv.Atoi(pstr); e == nil {
 			port = p
 		}
 	}
 	rl := relay.New(relay.Config{OperatorKey: cfg.OpKey})
 	srv := &http.Server{Addr: listen, Handler: rl.Handler()}
 	go srv.ListenAndServe()
-	health := fmt.Sprintf("http://%s/healthz", localhostOf(listen))
-	if err := waitHTTP(health, 10*time.Second); err != nil {
+	if err := waitHTTP(fmt.Sprintf("http://%s/healthz", localhostOf(listen)), 10*time.Second); err != nil {
 		srv.Close()
 		return nil, fmt.Errorf("relay did not start on %s: %w", listen, err)
 	}
@@ -131,7 +156,6 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	)
 	switch cfg.Mode {
 	case "", "quick":
-		// Random public domain via a cloudflared quick tunnel. No account; suits short tasks.
 		tunnel, st, err := quickTunnelRetry(cfg.Cloudflared, port, 5, 10*time.Second)
 		if err != nil {
 			srv.Close()
@@ -139,29 +163,28 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		}
 		stop = st
 		wsURL = strings.Replace(tunnel, "https://", "wss://", 1) + "/ws"
-	case "relay":
-		// Fixed public address fronted by an existing proxy / named tunnel / dedicated relay. The
-		// address does not change, so an agent that drops can reconnect to the SAME url - the property
-		// long tasks need. No tunnel is started here.
+	case "embedded":
 		if cfg.PublicAddr == "" {
 			srv.Close()
-			return nil, fmt.Errorf("mode=relay needs PublicAddr (the fixed wss://.../ws children dial)")
+			return nil, fmt.Errorf("mode=embedded needs PublicAddr (the fixed wss://.../ws children dial)")
 		}
 		wsURL = cfg.PublicAddr
 	default:
 		srv.Close()
-		return nil, fmt.Errorf("unknown Mode %q (want quick or relay)", cfg.Mode)
+		return nil, fmt.Errorf("unknown Mode %q (want quick, external or embedded)", cfg.Mode)
 	}
 	rl.SetAddr(wsURL)
 
 	s := &Server{
 		cfg: cfg, rl: rl, relayPort: port, tunnelURL: wsURL, stopCFD: stop,
-		base:     base,
-		children: map[string]*Child{},
+		base: base, children: map[string]*Child{},
 	}
 	log.Printf("orch: mode=%s relay %s, public %s", cfg.Mode, s.base, wsURL)
 	return s, nil
 }
+
+// currentRelay returns the embedded relay, or nil in external mode (for tests/observability).
+func (s *Server) currentRelay() *relay.Relay { return s.rl }
 
 // TunnelURL is the public wss:// a child dials.
 func (s *Server) TunnelURL() string { return s.tunnelURL }

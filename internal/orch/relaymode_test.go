@@ -25,7 +25,7 @@ func TestRelayModeFixedAddress(t *testing.T) {
 
 	s, err := Start(context.Background(), Config{
 		Repo: "x/y", Token: "t", OpKey: "k",
-		Mode: "relay", PublicAddr: public, RelayAddr: listen,
+		Mode: "embedded", PublicAddr: public, RelayAddr: listen,
 	})
 	if err != nil {
 		t.Fatalf("start relay mode: %v", err)
