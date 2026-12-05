@@ -44,6 +44,8 @@ func main() {
 	secret := flag.String("secret", os.Getenv("GHACTRL_SECRET"), "one-time secret (from the dispatch)")
 	inst := flag.String("inst", os.Getenv("GHACTRL_INST"), "instance id (own reconnects keep the same secret)")
 	target := flag.String("proxy", "", "initial local target to publish, e.g. http://localhost:8080")
+	label := flag.String("label", os.Getenv("GHACTRL_LABEL"), "free label for this runner (e.g. its OS); shown by the relay /agents")
+	maxRun := flag.Duration("max-runtime", 0, "exit after this long (0 = forever); a child in a fan-out sets it so its job ends cleanly")
 	flag.Parse()
 	if *serverFlag == "" || *job == "" || *secret == "" {
 		log.Fatal("ghactrl-agent needs -server, -job and -secret")
@@ -65,10 +67,15 @@ func main() {
 
 	// agentkit serves the CONTROL channel. It is the same Agent across reconnects, so jobs survive.
 	ag := server.New(server.Options{Root: mustCwd()})
-	controlURL := *serverFlag + "?role=runner&jobname=" + esc(*job) + "&secret=" + esc(*secret) + "&inst=" + esc(*inst)
+	controlURL := *serverFlag + "?role=runner&jobname=" + esc(*job) + "&secret=" + esc(*secret) +
+		"&inst=" + esc(*inst) + "&label=" + esc(*label)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if *maxRun > 0 {
+		ctx, cancel = context.WithTimeout(ctx, *maxRun)
+		defer cancel()
+	}
 
 	// Reconnect both channels with backoff forever.
 	go runControl(ctx, ag, controlURL, getTgt)
