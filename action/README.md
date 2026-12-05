@@ -20,7 +20,7 @@ on:
 # ...
 - uses: easydev-org/ghactrl/action@main
   with:
-    release: v0.0.1                 # the ghactrl release to take the agent binary from
+    release: v0.0.2                 # the ghactrl release to take the agent binary from
     proxy-target: ""                # optional: http://localhost:8080 to publish
 ```
 

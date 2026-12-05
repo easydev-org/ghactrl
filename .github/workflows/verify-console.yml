@@ -22,7 +22,7 @@ jobs:
       - name: start ghactrl-agent
         uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.1
+          release: v0.0.2
           proxy-target: ${{ inputs.proxy-target }}
       - name: hold the job open so the agent stays alive
         run: sleep 900
