@@ -45,6 +45,14 @@ for all of them: a child that cannot start (quota, queue, failure) simply never 
 others finish normally. This is what `matrix:` cannot express — the set is decided at runtime and each
 member is handled on its own schedule.
 
+## Known trade-off: a child self-exits on a timer
+
+A child runner cannot be told "you are done" by closing a socket (the agent reconnects by design). So the
+child sets `max-runtime` and exits on its own after that many seconds. The orchestrator passes a bounded
+value (default 300s) via the `max-runtime` dispatch input, so a finished child lingers at most that long.
+A production build would add an explicit "exit after idle" signal to the agent; the demo keeps it simple
+and bounded.
+
 ## Setup (once, in the org)
 
 1. Keep this repo as your **runners repo** (e.g. `myorg/runners`).

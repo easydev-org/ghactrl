@@ -78,6 +78,7 @@ func main() {
 		settle     = flag.Duration("settle", 3*time.Minute, "how long to keep accepting children before finishing")
 		readyWait  = flag.Duration("ready-wait", 4*time.Minute, "max time to wait for any one child to appear")
 		report     = flag.String("report", "orch-report.json", "where to write the JSON report")
+		childMax   = flag.Int("child-max-runtime", 300, "each child self-exits after this many seconds")
 	)
 	var targets stringSlice
 	flag.Var(&targets, "target", "a child runner label (repeatable), e.g. -target ubuntu-latest -target windows-latest")
@@ -128,7 +129,8 @@ func main() {
 			log.Printf("child %s: mint secret: %v", name, err)
 			continue
 		}
-		inputs := map[string]string{"jobname": name, "secret": secret, "server": infoAddr, "os": t}
+		inputs := map[string]string{"jobname": name, "secret": secret, "server": infoAddr, "os": t,
+			"max-runtime": fmt.Sprintf("%d", *childMax)}
 		if err := ghDispatch(*token, *repo, *workflow, *ref, inputs); err != nil {
 			log.Printf("child %s (%s): dispatch failed: %v", name, t, err)
 			continue

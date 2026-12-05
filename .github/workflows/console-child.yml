@@ -15,6 +15,7 @@ on:
       secret:           { required: true,  type: string }
       server:           { required: true,  type: string }
       proxy-target:     { required: false, type: string }
+      max-runtime:      { required: false, type: string, default: "300" }
 
 permissions:
   contents: read
@@ -31,5 +32,5 @@ jobs:
           release: v0.0.9
           proxy-target: ${{ inputs.proxy-target }}
           label: ${{ inputs.os }}
-          max-runtime: "600"     # exit after 10 min even if never signalled
+          max-runtime: ${{ inputs.max-runtime }}   # self-exit after this many seconds (bounded)
           max-seconds: "660"
