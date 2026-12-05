@@ -1,0 +1,605 @@
+// Package orch is the reusable orchestration core behind the daemon (cmd/orchd) and the one-shot
+// orchestrator (cmd/orch). It owns one relay + one cloudflared quick tunnel for the lifetime of the
+// process, dispatches child runners into a runners repo, and drives them over the agent. A control
+// HTTP API on loopback lets a Python (or any) script spawn runners, wait for them, run staged jobs,
+// collect artifacts and cancel - all the primitives a Python orchestrator needs.
+package orch
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/easydev-org/agentkit/client"
+	"github.com/easydev-org/agentkit/ws"
+
+	"github.com/easydev-org/ghactrl/internal/relay"
+)
+
+// Config configures a Server.
+type Config struct {
+	Repo            string // org/repo whose workflow dispatches children (the runners repo)
+	Workflow        string // child workflow file, e.g. console-child.yml
+	Ref             string // git ref
+	Token           string // GitHub token with actions:write
+	User            string // display name for children
+	OpKey           string // relay operator key ("" => random)
+	Cloudflared     string // path to cloudflared ("" => "cloudflared")
+	ChildMaxRuntime int    // seconds each child self-exits after (0 => 300)
+	CollectDir      string // default dir to save collected files
+}
+
+// Server is a running orchestration host: relay + tunnel + control API + child registry.
+type Server struct {
+	cfg       Config
+	rl        *relay.Relay
+	relayPort int
+	tunnelURL string // wss://.../ws
+	stopCFD   func()
+	base      string // http://127.0.0.1:<relayPort>
+
+	mu       sync.Mutex
+	children map[string]*Child
+	seq      int
+}
+
+// Child is one dispatched runner.
+type Child struct {
+	Jobname string    `json:"jobname"`
+	Target  string    `json:"target"`
+	RunID   int64     `json:"run_id"`
+	Ready   bool      `json:"ready"`
+	Spawned time.Time `json:"spawned"`
+}
+
+// Start brings up the relay and the quick tunnel and returns a ready Server.
+func Start(ctx context.Context, cfg Config) (*Server, error) {
+	if cfg.Workflow == "" {
+		cfg.Workflow = "console-child.yml"
+	}
+	if cfg.Ref == "" {
+		cfg.Ref = "main"
+	}
+	if cfg.User == "" {
+		cfg.User = "agent-A"
+	}
+	if cfg.OpKey == "" {
+		cfg.OpKey = randomKey()
+	}
+	if cfg.Cloudflared == "" {
+		cfg.Cloudflared = "cloudflared"
+	}
+	if cfg.ChildMaxRuntime <= 0 {
+		cfg.ChildMaxRuntime = 300
+	}
+	if cfg.CollectDir == "" {
+		cfg.CollectDir = "artifacts"
+	}
+
+	port := freePort()
+	rl := relay.New(relay.Config{OperatorKey: cfg.OpKey})
+	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: rl.Handler()}
+	go srv.ListenAndServe()
+	if err := waitHTTP(fmt.Sprintf("http://127.0.0.1:%d/healthz", port), 10*time.Second); err != nil {
+		srv.Close()
+		return nil, fmt.Errorf("relay did not start: %w", err)
+	}
+
+	tunnel, stop, err := quickTunnelRetry(cfg.Cloudflared, port, 5, 10*time.Second)
+	if err != nil {
+		srv.Close()
+		return nil, fmt.Errorf("quick tunnel: %w", err)
+	}
+	wsURL := strings.Replace(tunnel, "https://", "wss://", 1) + "/ws"
+	rl.SetAddr(wsURL)
+
+	s := &Server{
+		cfg: cfg, rl: rl, relayPort: port, tunnelURL: wsURL, stopCFD: stop,
+		base:     fmt.Sprintf("http://127.0.0.1:%d", port),
+		children: map[string]*Child{},
+	}
+	log.Printf("orch: relay %s, tunnel %s", s.base, wsURL)
+	return s, nil
+}
+
+// TunnelURL is the public wss:// a child dials.
+func (s *Server) TunnelURL() string { return s.tunnelURL }
+
+// Close stops the tunnel and relay.
+func (s *Server) Close() {
+	if s.stopCFD != nil {
+		s.stopCFD()
+	}
+}
+
+// Spawn dispatches one child runner for a target label and returns its jobname + run id.
+func (s *Server) Spawn(target string) (*Child, error) {
+	s.mu.Lock()
+	s.seq++
+	name := fmt.Sprintf("orch-%d-%d", time.Now().Unix(), s.seq)
+	s.mu.Unlock()
+
+	secret, addr, err := s.mintSecret(name, s.cfg.User)
+	if err != nil {
+		return nil, fmt.Errorf("mint secret: %w", err)
+	}
+	inputs := map[string]string{
+		"jobname": name, "secret": secret, "server": addr, "os": target,
+		"max-runtime": fmt.Sprintf("%d", s.cfg.ChildMaxRuntime),
+	}
+	runID, err := ghDispatch(s.cfg.Token, s.cfg.Repo, s.cfg.Workflow, s.cfg.Ref, inputs)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch: %w", err)
+	}
+	c := &Child{Jobname: name, Target: target, RunID: runID, Spawned: time.Now()}
+	s.mu.Lock()
+	s.children[name] = c
+	s.mu.Unlock()
+	log.Printf("orch: spawned %s (%s) run %d", name, target, runID)
+	return c, nil
+}
+
+// WaitReady blocks until the child's agent appears in /agents (or the timeout).
+func (s *Server) WaitReady(ctx context.Context, jobname string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if up, _ := s.agentReady(jobname); up {
+			s.mu.Lock()
+			if c := s.children[jobname]; c != nil {
+				c.Ready = true
+			}
+			s.mu.Unlock()
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("agent %s never appeared within %s", jobname, timeout)
+}
+
+// JobSpec is what to run on a child.
+type JobSpec struct {
+	Shell  string
+	Script string
+	Lang   string
+	Args   []string
+}
+
+// JobResult is the outcome of one job on a child (and any artifacts it declared).
+type JobResult struct {
+	JobID     string         `json:"job_id"`
+	Exit      int            `json:"exit"`
+	Output    []string       `json:"output,omitempty"`
+	Results   []string       `json:"results,omitempty"`
+	Stages    []string       `json:"stages,omitempty"`
+	Artifacts []ArtifactInfo `json:"artifacts,omitempty"`
+}
+
+// ArtifactInfo is one file pulled back over the agent.
+type ArtifactInfo struct {
+	Remote string `json:"remote"`
+	Local  string `json:"local"`
+	Bytes  int64  `json:"bytes"`
+	Sha256 string `json:"sha256"`
+}
+
+// Run sends one job to a child's agent and waits for it, collecting any declared artifacts.
+func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout time.Duration) (*JobResult, error) {
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	defer cl.Close()
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := cl.Ping(runCtx); err != nil {
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+
+	var id string
+	if spec.Script != "" {
+		id, err = cl.RunScript(runCtx, spec.Lang, spec.Script, spec.Args...)
+	} else {
+		id, err = cl.Start(runCtx, spec.Shell)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var lines []string
+	j, err := cl.Follow(runCtx, id, func(chunk string) {
+		for _, ln := range strings.Split(strings.TrimRight(chunk, "\n"), "\n") {
+			lines = append(lines, ln)
+		}
+	})
+	res := &JobResult{JobID: id, Output: lines}
+	if j != nil {
+		res.Exit = int(j.Exit)
+	}
+	if err != nil {
+		return res, err
+	}
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		switch {
+		case strings.HasPrefix(t, "RESULT:"):
+			res.Results = append(res.Results, strings.TrimSpace(strings.TrimPrefix(t, "RESULT:")))
+		case strings.HasPrefix(t, "stage:"):
+			res.Stages = append(res.Stages, strings.TrimSpace(strings.TrimPrefix(t, "stage:")))
+		}
+	}
+
+	// Collect artifacts declared with "artifact: <path>".
+	for _, remote := range parseArtifacts(lines) {
+		a, err := s.pullArtifact(cl, jobname, remote)
+		if err != nil {
+			log.Printf("orch: %s artifact %s: %v", jobname, remote, err)
+			continue
+		}
+		res.Artifacts = append(res.Artifacts, *a)
+	}
+	return res, nil
+}
+
+func (s *Server) pullArtifact(cl *client.Client, jobname, remote string) (*ArtifactInfo, error) {
+	dir := filepath.Join(s.cfg.CollectDir, jobname)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	local := filepath.Join(dir, filepath.Base(remote))
+	f, err := os.Create(local)
+	if err != nil {
+		return nil, err
+	}
+	dlCtx, c := context.WithTimeout(context.Background(), 10*time.Minute)
+	n, err := cl.Download(dlCtx, remote, f)
+	c()
+	f.Close()
+	if err != nil {
+		os.Remove(local)
+		return nil, err
+	}
+	return &ArtifactInfo{Remote: remote, Local: local, Bytes: n, Sha256: sha256File(local)}, nil
+}
+
+// Cancel cancels a child's GitHub run (releases the runner) and forgets it.
+func (s *Server) Cancel(jobname string) error {
+	s.mu.Lock()
+	c := s.children[jobname]
+	s.mu.Unlock()
+	if c == nil {
+		return fmt.Errorf("no such child: %s", jobname)
+	}
+	if err := cancelRun(s.cfg.Token, s.cfg.Repo, c.RunID); err != nil {
+		return err
+	}
+	log.Printf("orch: cancelled %s run %d", jobname, c.RunID)
+	return nil
+}
+
+// CancelAll cancels every child (the shutdown safety net: when the control process dies, callers stop
+// reaching us, and the agent max-downtime makes children exit on their own; CancelAll is the clean path).
+func (s *Server) CancelAll() {
+	s.mu.Lock()
+	names := make([]string, 0, len(s.children))
+	for n := range s.children {
+		names = append(names, n)
+	}
+	s.mu.Unlock()
+	for _, n := range names {
+		_ = s.Cancel(n)
+	}
+}
+
+// Agents lists the currently-online agents (from the relay).
+func (s *Server) Agents() ([]Agent, error) {
+	var out struct {
+		Agents []Agent `json:"agents"`
+	}
+	if err := getJSON(s.base+"/agents", &out); err != nil {
+		return nil, err
+	}
+	return out.Agents, nil
+}
+
+// Agent mirrors the relay's /agents entry.
+type Agent struct {
+	Jobname string `json:"jobname"`
+	Label   string `json:"label"`
+	Who     string `json:"who"`
+	Email   string `json:"email"`
+}
+
+func (s *Server) agentReady(jobname string) (bool, error) {
+	ags, err := s.Agents()
+	if err != nil {
+		return false, err
+	}
+	for _, a := range ags {
+		if a.Jobname == jobname {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) mintSecret(jobname, user string) (secret, addr string, err error) {
+	var sec struct {
+		Secret string `json:"secret"`
+	}
+	if err := postJSON(s.base+"/secret", s.cfg.OpKey, map[string]string{"jobname": jobname, "user": user}, &sec); err != nil {
+		return "", "", err
+	}
+	var info struct {
+		Addr string `json:"addr"`
+	}
+	if err := getJSON(s.base+"/info", &info); err != nil {
+		return "", "", err
+	}
+	return sec.Secret, info.Addr, nil
+}
+
+// ---- shared helpers (mirrored from cmd/orch) -------------------------------------------
+
+func parseArtifacts(lines []string) []string {
+	var out []string
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		low := strings.ToLower(t)
+		var p string
+		switch {
+		case strings.HasPrefix(low, "artifact:"):
+			p = strings.TrimSpace(t[len("artifact:"):])
+		case strings.HasPrefix(low, "artifact "):
+			p = strings.TrimSpace(t[len("artifact "):])
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func sha256File(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) (int64, error) {
+	before := newestRunID(token, repo, workflow)
+	body, _ := json.Marshal(map[string]any{"ref": ref, "inputs": inputs})
+	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", repo, workflow)
+	req, _ := http.NewRequest("POST", url, strings.NewReader(string(body)))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, fmt.Errorf("dispatch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if id := newestRunID(token, repo, workflow); id > before {
+			return id, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return 0, nil
+}
+
+func newestRunID(token, repo, workflow string) int64 {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/runs?per_page=1", repo, workflow)
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Runs []struct {
+			ID int64 `json:"id"`
+		} `json:"workflow_runs"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Runs) == 0 {
+		return 0
+	}
+	return out.Runs[0].ID
+}
+
+func cancelRun(token, repo string, runID int64) error {
+	if runID == 0 {
+		return nil
+	}
+	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/runs/%d/cancel", repo, runID)
+	req, _ := http.NewRequest("POST", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("cancel HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+func dial(base, job, key string) (*client.Client, *websocket.Conn, error) {
+	u := strings.Replace(base, "http://", "ws://", 1) + "/ws?role=operator&jobname=" + job
+	h := http.Header{}
+	if key != "" {
+		h.Set("Authorization", "Bearer "+key)
+	}
+	c, _, err := websocket.DefaultDialer.Dial(u, h)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.SetReadLimit(32 << 20)
+	return client.New(ws.New(c), ""), c, nil
+}
+
+var tunnelRe = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
+
+func quickTunnelRetry(cfd string, port, tries int, gap time.Duration) (string, func(), error) {
+	var lastErr error
+	for i := 0; i < tries; i++ {
+		u, stop, err := quickTunnel(cfd, port)
+		if err == nil {
+			return u, stop, nil
+		}
+		lastErr = err
+		log.Printf("orch: tunnel attempt %d/%d failed: %v", i+1, tries, err)
+		time.Sleep(gap)
+	}
+	return "", nil, lastErr
+}
+
+func quickTunnel(cfd string, port int) (string, func(), error) {
+	cmd := exec.Command(cfd, "tunnel", "--url", fmt.Sprintf("http://127.0.0.1:%d", port), "--no-autoupdate")
+	pr, pw := io.Pipe()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err := cmd.Start(); err != nil {
+		return "", nil, err
+	}
+	urlCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc []byte
+		for {
+			n, err := pr.Read(buf)
+			if n > 0 {
+				acc = append(acc, buf[:n]...)
+				fmt.Fprint(os.Stderr, string(buf[:n]))
+				if m := tunnelRe.Find(acc); m != nil {
+					select {
+					case urlCh <- string(m):
+					default:
+					}
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	stop := func() {
+		_ = pw.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	select {
+	case u := <-urlCh:
+		return u, stop, nil
+	case <-time.After(45 * time.Second):
+		stop()
+		return "", nil, fmt.Errorf("cloudflared printed no trycloudflare URL in 45s")
+	}
+}
+
+func postJSON(url, key string, in, out any) error {
+	b, _ := json.Marshal(in)
+	req, _ := http.NewRequest("POST", url, strings.NewReader(string(b)))
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+func getJSON(url string, out any) error {
+	resp, err := http.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("%s", resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func freePort() int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 8080
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func waitHTTP(url string, d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if resp, err := http.Get(url); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return nil
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("not ready: %s", url)
+}
+
+func randomKey() string {
+	const h = "0123456789abcdef"
+	b := make([]byte, 16)
+	if f, err := os.Open("/dev/urandom"); err == nil {
+		f.Read(b)
+		f.Close()
+	}
+	o := make([]byte, len(b)*2)
+	for i, c := range b {
+		o[i*2], o[i*2+1] = h[c>>4], h[c&0xf]
+	}
+	return string(o)
+}
