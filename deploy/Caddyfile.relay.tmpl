@@ -1,0 +1,29 @@
+# Caddyfile.relay.tmpl — the visitor entry for the relay, RENDERED AT DEPLOY TIME.
+#
+# deploy.sh substitutes ${VISITOR_DOMAIN} (e.g. relay.example.com) and ${CF_API_TOKEN} stays a {env.*}
+# reference read by Caddy at runtime. Nothing private is committed: only this template.
+#
+# = WHY THE VISITOR PATH TERMINATES TLS HERE, NOT AT CLOUDFLARE ==========================
+#
+# Cloudflare's free Universal SSL covers a zone and its one-label wildcard only. It does NOT cover a
+# two-label name (X.relay.example.com), so a proxied such name gets `TLS alert handshake failure`
+# (measured). The free fix: make the visitor wildcard a DNS-only (grey) A record to this box, and let
+# CADDY terminate TLS with a Let's Encrypt wildcard it obtains via ACME DNS-01.
+#
+# = WHAT EACH LINE IS ==================================================================
+#
+#   tls { dns cloudflare {env.CF_API_TOKEN} }   issue the wildcard cert with DNS-01, no port-80 needed
+#   reverse_proxy localhost:${RELAY_PORT}       hand every request to the local relay, which reads the
+#                                               <name> from the Host and finds the runner bound to it
+#   flush_interval -1                           do not buffer; keep websocket/streaming alive
+# =========================================================================================
+
+*.${VISITOR_DOMAIN} {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+	reverse_proxy localhost:${RELAY_PORT} {
+		header_up Host {host}
+		flush_interval -1
+	}
+}

@@ -1,0 +1,21 @@
+# cloudflared-config.yml.tmpl — the tunnel's ingress, RENDERED AT DEPLOY TIME.
+#
+# deploy.sh substitutes ${RELAY_DOMAIN}, ${VISITOR_DOMAIN} and ${TUNNEL_ID} (from the environment) and
+# installs the result at /etc/cloudflared/config.yml. The real domain, tunnel id and account are NOT in
+# this repository - only this template is.
+#
+# LOCAL CONFIG, NOT TUNNEL_TOKEN: the ingress lives HERE, so no Cloudflare Tunnel API permission is
+# needed (the available token only has Zone/DNS). The creds file is built from the connector token.
+tunnel: ${TUNNEL_ID}
+credentials-file: /etc/cloudflared/creds.json
+no-autoupdate: true
+ingress:
+  # the runner side: a GitHub runner dials wss://${RELAY_DOMAIN}/ws (control + proxy websockets)
+  - hostname: ${RELAY_DOMAIN}
+    service: http://localhost:${RELAY_PORT}
+  # the visitor side: <name>.${VISITOR_DOMAIN} reaches the SAME relay; normally served by the box's
+  # Caddy on 443 (free LE *.visitor cert), not through CF, so this only matters if a name is ever
+  # pointed at the tunnel instead of the A record.
+  - hostname: "*.${VISITOR_DOMAIN}"
+    service: http://localhost:${RELAY_PORT}
+  - service: http_status:404

@@ -1,0 +1,19 @@
+[Unit]
+Description=cloudflared tunnel (the relay domain -> the local relay)
+After=network-online.target ghactrl-server.service
+Wants=network-online.target
+
+[Service]
+# THE TUNNEL IS WHY A FOREIGN GITHUB RUNNER CAN REACH THIS BOX AT ALL. A runner is a foreign machine,
+# and the firewall RSTs a foreign TLS handshake to the China IP; Cloudflare is reachable from both
+# sides, so the runner connects to CF and CF forwards to this outbound tunnel. See the README.
+#
+# LOCAL CONFIG, NOT TUNNEL_TOKEN: the ingress (the relay + visitor domains -> localhost:8080)
+# lives in /etc/cloudflared/config.yml, which is why this needs no Cloudflare Tunnel API permission.
+ExecStart=/usr/local/bin/cloudflared tunnel --config /etc/cloudflared/config.yml run
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

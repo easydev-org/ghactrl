@@ -1,0 +1,124 @@
+// ghactrl.proto - THE ONE definition of the wire, shared by all three binaries:
+// ghactrl-server (the relay), ghactrl-agent (in the runner) and ghactrl-cli (the operator).
+//
+// = TWO INTERFACES =====================================================================
+//
+//  1. WebSocket frames: one binary message = one serialized Frame, both directions. The relay
+//     forwards a Frame's payload bytes WITHOUT re-encoding, so the shape below is what both peers
+//     agree on. ONE WebSocket carries BOTH the control (Cmd/Out/SetProxy) AND the proxy (Http/HttpResp).
+//  2. REST (HTTP JSON): /register, /secret, /info. See the identity section.
+syntax = "proto3";
+
+package ghactrl;
+
+option go_package = "github.com/easydev-org/ghactrl/protocol/gen;ghactrlpb";
+
+// ============================ the WebSocket frame =====================================
+
+// A control or proxy message. Exactly one of the payloads is set.
+message Frame {
+  oneof payload {
+    Attached attached = 1;  // server -> peer: you are attached, as this role
+    State    state    = 2;  // server -> operator: runner presence + identity
+    Refused  refused  = 3;  // server -> runner: this jobname is taken; stop
+    Ready    ready    = 4;  // runner -> operator: agent is up (pid, cwd)
+    Cmd      cmd      = 5;  // operator -> runner: run this shell line
+    Out      out      = 6;  // runner -> operator: its stdout/stderr and exit
+    Http     http     = 7;  // server -> runner: a public HTTP request to forward to the target
+    HttpResp httpresp = 8;  // runner -> server: the response
+    Ping     ping     = 9;  // liveness (in addition to the WS-level ping/pong)
+    SetProxy setproxy = 10; // operator -> runner: (re)point the forwarded target at runtime
+    ProxyAck ack      = 11; // runner -> operator: the new target is in effect
+  }
+}
+
+message Attached {
+  string role = 1;
+  // for an agent: the identity to adopt (set git user.name/email). Empty for an operator.
+  string name  = 2;
+  string email = 3;
+  string avatar = 4;
+}
+
+// State is what the operator sees for a job: is an agent here, and whose identity is it.
+message State {
+  bool   runner = 1;
+  string who    = 2; // the registered display name (also the git user.name)
+  string email  = 3; // the registered email (also the git user.email)
+  string avatar = 4;
+}
+
+message Refused { string reason = 1; }
+
+message Ready {
+  int64  pid     = 1;
+  string cwd     = 2;
+  string target  = 3; // the current proxy target, "" if none
+}
+
+message Cmd {
+  string id   = 1; // opaque; echoed in Out
+  string line = 2; // the shell line
+  string cwd  = 3; // optional working directory
+}
+
+message Out {
+  string id     = 1;
+  string stdout = 2;
+  int32  exit   = 3;
+}
+
+// Http and HttpResp carry the body as RAW BYTES (binary on the wire already, so bytes are exact).
+message Http {
+  string            id      = 1;
+  string            method  = 2;
+  string            path    = 3;
+  map<string, string> headers = 4;
+  bytes             body    = 5;
+}
+
+message HttpResp {
+  string            id      = 1;
+  int32             status  = 2;
+  map<string, string> headers = 3;
+  bytes             body    = 4;
+}
+
+message Ping { int64 at = 1; }
+
+// SetProxy / ProxyAck: the runtime switch. The operator points the job's public subdomain at a new
+// local target without redispatching; target "" means "stop publishing".
+message SetProxy { string target = 1; }
+message ProxyAck { string target = 1; string error = 2; }
+
+// ============================ identity (REST) =========================================
+
+// A USER is a display identity: a display name (used for git user.name), an email (git user.email),
+// and an avatar (display only). Phase one has NO authentication: anyone may register or reuse a name.
+message User {
+  string name = 1; // display name == git user.name
+  string email = 2; // == git user.email
+  string avatar = 3; // display only; any URL
+}
+
+message RegisterRequest {
+  string name = 1;
+  string email = 2;
+  string avatar = 3;
+}
+message RegisterResponse { User user = 1; }
+
+// A SECRET is one DISPATCH's one-time credential, bound to a jobname + user. TTL ~10 min, single use:
+// the first agent to connect consumes it; the SAME agent may reconnect; a DIFFERENT agent is refused.
+message SecretRequest {
+  string jobname = 1; // required; must be unused (the server refuses a repeat)
+  string user = 2; // the registered display name
+}
+message SecretResponse {
+  string secret = 1;
+  int64  expires = 2; // unix seconds
+}
+
+message InfoResponse {
+  string addr = 1; // the public wss:// URL a runner should dial, e.g. wss://relay.example.com/ws
+}

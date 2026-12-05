@@ -1,0 +1,19 @@
+[Unit]
+Description=ghactrl-server (control console + service-bind relay)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# OPERATOR KEY AND PUBLIC ADDRESS ARE A SEPARATE 0600 FILE, not on the ExecStart line, so they do not
+# show in `ps` or the journal. /etc/ghactrl.env holds:
+#   GHACTRL_OPERATOR_KEY=...     the fixed CLI key (the CLI stores the same value in ~/.config/ghactrl/key)
+#   GHACTRL_ADDR=wss://<relay>/ws   what /info returns to a dispatching CLI
+EnvironmentFile=/etc/ghactrl.env
+ExecStart=/usr/local/bin/ghactrl-server --http :8080
+Restart=always
+RestartSec=2
+# one WebSocket per job; a few hundred is normal, so lift the fd limit above the default 1024.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
