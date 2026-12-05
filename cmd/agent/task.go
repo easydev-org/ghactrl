@@ -96,19 +96,17 @@ func (tt *taskTable) start(id, line, cwd string) (*task, error) {
 // kill stops a running task by killing its process group.
 func (t *task) kill() {
 	t.mu.Lock()
-	running := t.state == "running"
-	pid := t.pid
-	t.mu.Unlock()
-	if !running {
+	if t.state != "running" {
+		t.mu.Unlock()
 		return
 	}
-	killGroup(pid)
-	t.mu.Lock()
-	if t.state == "running" {
-		t.state = "killed"
-		t.exit = -1
-	}
+	// Mark it killed BEFORE killing, so the Wait goroutine (which only ever sets "done" from
+	// "running") cannot race in and record it as a normal completion.
+	t.state = "killed"
+	t.exit = -1
+	pid := t.pid
 	t.mu.Unlock()
+	killGroup(pid)
 }
 
 // info snapshots the task, reading up to maxTaskOutput bytes of its output file starting at `since`.
