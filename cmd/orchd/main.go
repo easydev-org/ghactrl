@@ -69,6 +69,7 @@ func main() {
 		log.Fatalf("start: %v", err)
 	}
 	defer srv.Close()
+	srv.StartLease(context.Background(), 15*time.Second)
 
 	ln, err := net.Listen("tcp", *ctrlAddr)
 	if err != nil {
@@ -186,8 +187,8 @@ func main() {
 	log.Printf("control API on %s", ctrlURL)
 	fmt.Printf("GHA_CONTROL=%s\n", ctrlURL)
 
-	// On SIGTERM/SIGINT (the orchestrator job was cancelled), cancel every child run before exiting, so
-	// none is left running. This is the guarantee that cancelling orchd cancels the whole fan-out.
+	// On SIGTERM/SIGINT, cancel every child run before exiting. GitHub also SIGKILLs the process tree
+	// on job cancel (which no handler can catch), so there is ALSO a parent-death watchdog below.
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
@@ -197,6 +198,25 @@ func main() {
 		srv.Close()
 		os.Exit(143)
 	}()
+
+	// PARENT-DEATH WATCHDOG. When the orchestrator job is cancelled, GitHub kills the step's process
+	// tree with SIGKILL - a signal no handler can catch - so orchd may die without cleaning up. But if
+	// the parent (the shell/python driving us) is gone while the relay is a DIFFERENT host (external
+	// mode), the children keep running and the shared relay never notices. So: if our parent process
+	// disappears, cancel all children and exit. Linux: reparent to init (ppid==1) after the parent dies.
+	if ppid := os.Getppid(); ppid > 0 {
+		go func(parent int) {
+			for {
+				time.Sleep(2 * time.Second)
+				if os.Getppid() != parent && os.Getppid() == 1 {
+					log.Printf("orchd: parent (%d) is gone; cancelling all children", parent)
+					srv.CancelAll()
+					srv.Close()
+					os.Exit(143)
+				}
+			}
+		}(ppid)
+	}
 
 	if err := http.Serve(ln, mux); err != nil {
 		log.Fatal(err)

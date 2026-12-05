@@ -155,6 +155,11 @@ func serveProxyConn(c *websocket.Conn, getTgt func() string, setTgt func(string)
 			continue
 		}
 		switch {
+		case f.GetRefused() != nil:
+			// The relay/orchestrator says stop (e.g. its lease expired because the orchestrator was
+			// killed). Exit cleanly so this runner's job ends, not hangs until max-runtime.
+			log.Printf("refused by relay: %s; exiting", f.GetRefused().Reason)
+			os.Exit(0)
 		case f.GetHttp() != nil:
 			h := f.GetHttp()
 			go func(h *pb.Http) {

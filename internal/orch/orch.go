@@ -475,6 +475,44 @@ func (s *Server) CancelAll() {
 	}
 }
 
+// StartLease runs a heartbeat: every interval it tells the relay "I am still driving these children",
+// so a relay that outlives this orchestrator (external mode) can expire them if we are killed. Call it
+// once after Start; it stops when ctx is done.
+func (s *Server) StartLease(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.mu.Lock()
+				names := make([]string, 0, len(s.children))
+				for n := range s.children {
+					names = append(names, n)
+				}
+				s.mu.Unlock()
+				if len(names) == 0 {
+					continue
+				}
+				body, _ := json.Marshal(map[string]any{"jobnames": names})
+				req, _ := http.NewRequest("POST", s.base+"/lease", strings.NewReader(string(body)))
+				req.Header.Set("Content-Type", "application/json")
+				if s.cfg.OpKey != "" {
+					req.Header.Set("Authorization", "Bearer "+s.cfg.OpKey)
+				}
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+}
+
 // Agents lists the currently-online agents (from the relay).
 func (s *Server) Agents() ([]Agent, error) {
 	var out struct {

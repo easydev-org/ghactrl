@@ -38,6 +38,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -225,6 +226,13 @@ type relay struct {
 	maxAll   int
 	maxPerIP int
 	reqSeq   uint64
+
+	// leases: a jobname -> last time an orchestrator said "I am still driving this". A janitor expires
+	// stale ones (orchd died, SIGKILLed with its job) and tells the agent to stop, so cancelling the
+	// orchestrator reliably stops its children even across a shared (external) relay.
+	leaseMu  sync.Mutex
+	leases   map[string]time.Time
+	leaseTTL time.Duration
 }
 
 func (r *relay) admit(ip string) string {
@@ -697,6 +705,26 @@ func (r *relay) handleSecret(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, map[string]any{"secret": secret, "expires": exp.Unix()})
 }
 
+func (rl *Relay) handleLease(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !rl.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
+	var in struct {
+		Jobnames []string `json:"jobnames"`
+	}
+	if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&in); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	rl.Lease(in.Jobnames)
+	writeJSON(w, 200, map[string]any{"leased": len(in.Jobnames)})
+}
+
 func (r *relay) handleIdent(w http.ResponseWriter, req *http.Request) {
 	u, ok := r.st.identityFor(req.URL.Query().Get("jobname"))
 	if !ok {
@@ -771,7 +799,15 @@ func New(c Config) *Relay {
 	if c.SecretTTL <= 0 {
 		c.SecretTTL = 10 * time.Minute
 	}
+	leaseTTL := 45 * time.Second
+	if v := os.Getenv("GHACTRL_LEASE_TTL_SEC"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			leaseTTL = time.Duration(n) * time.Second
+		}
+	}
 	return &Relay{relay: &relay{
+		leases:   map[string]time.Time{},
+		leaseTTL: leaseTTL,
 		st:       newStore(),
 		opKey:    c.OperatorKey,
 		addr:     c.Addr,
@@ -785,6 +821,63 @@ func New(c Config) *Relay {
 
 // Relay wraps the internal state; it is safe for concurrent use.
 type Relay struct{ *relay }
+
+// Lease records that an orchestrator is still driving these jobnames (called periodically). Any jobname
+// whose lease goes stale is told to stop and disconnected.
+func (rl *Relay) Lease(jobnames []string) {
+	now := time.Now()
+	rl.relay.leaseMu.Lock()
+	first := len(rl.relay.leases) == 0
+	for _, j := range jobnames {
+		rl.relay.leases[j] = now
+	}
+	rl.relay.leaseMu.Unlock()
+	if first {
+		go rl.relay.leaseJanitor()
+	}
+}
+
+func (r *relay) leaseJanitor() {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		now := time.Now()
+		var expired []string
+		r.leaseMu.Lock()
+		for j, at := range r.leases {
+			if now.Sub(at) > r.leaseTTL {
+				expired = append(expired, j)
+				delete(r.leases, j)
+			}
+		}
+		r.leaseMu.Unlock()
+		for _, j := range expired {
+			log.Printf("relay: lease for %q expired; stopping its agent", j)
+			r.stopJob(j)
+		}
+	}
+}
+
+// stopJob asks a job's agent to finish: send Refused on its proxy channel (ghactrl proto the relay owns)
+// and close the control socket. The agent exits 0 on Refused, so its run ends SUCCESS, not cancelled.
+func (r *relay) stopJob(name string) {
+	r.mu.Lock()
+	j := r.jobs[name]
+	r.mu.Unlock()
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	ag, proxy := j.agent, j.proxy
+	j.mu.Unlock()
+	if proxy != nil {
+		proxy.sendFrame(&pb.Frame{Payload: &pb.Frame_Refused{Refused: &pb.Refused{Reason: "orchestrator gone"}}})
+	}
+	if ag != nil {
+		time.Sleep(200 * time.Millisecond)
+		ag.close()
+	}
+}
 
 // SetAddr updates the public URL reported by /info (the orchestrator sets it once the tunnel is known).
 func (rl *Relay) SetAddr(addr string) {
@@ -802,6 +895,7 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/info", rl.handleInfo)
 	mux.HandleFunc("/ident", rl.handleIdent)
 	mux.HandleFunc("/agents", rl.handleAgents)
+	mux.HandleFunc("/lease", rl.handleLease)
 	mux.HandleFunc("/ws", rl.handleWS)
 	mux.HandleFunc("/", rl.proxyHandler)
 	return mux
