@@ -437,11 +437,6 @@ func (s *Server) Finish(ctx context.Context, jobname string) error {
 	defer cl.Close()
 	fctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	if err := cl.Ping(fctx); err != nil {
-		// the agent is already gone (it exited, or the run ended): that is a finished child, not an error.
-		log.Printf("orch: %s already gone (%v); treating as finished", jobname, err)
-		return nil
-	}
 	if err := cl.Shutdown(fctx); err != nil {
 		// the agent may close the socket right after replying; a read error here still means it is exiting.
 		log.Printf("orch: %s shutdown ack: %v (treating as finished)", jobname, err)
@@ -663,7 +658,9 @@ func dial(base, job, key string) (*client.Client, *websocket.Conn, error) {
 	if key != "" {
 		h.Set("Authorization", "Bearer "+key)
 	}
-	c, _, err := websocket.DefaultDialer.Dial(u, h)
+	d := *websocket.DefaultDialer
+	d.HandshakeTimeout = 10 * time.Second
+	c, _, err := d.Dial(u, h)
 	if err != nil {
 		return nil, nil, err
 	}
