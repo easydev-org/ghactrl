@@ -38,6 +38,7 @@ func main() {
 		cfd        = flag.String("cloudflared", "cloudflared", "path to cloudflared")
 		childMax   = flag.Int("child-max-runtime", 300, "child self-exit seconds")
 		collectDir = flag.String("collect-dir", "artifacts", "where collected files go")
+		maxRelay   = flag.Int64("max-relay-artifact", 0, "largest single file pulled over the relay in bytes (0 => 8 MiB); bigger files must use 'uploaded: <uri>' to ghcr/a release")
 		ctrlAddr   = flag.String("control", "127.0.0.1:0", "control API listen address")
 		// ONE switch for where the relay lives: leave it empty (or "quick") for a self-contained quick
 		// tunnel, or give a relay URL (wss://host/ws) to use an existing shared relay server. The mode,
@@ -59,6 +60,7 @@ func main() {
 		Repo: *repo, Workflow: *workflow, Ref: *ref, Token: *token, User: *user,
 		Cloudflared: *cfd, ChildMaxRuntime: *childMax, CollectDir: *collectDir,
 		Mode: m, PublicAddr: pub, OpKey: *opKey, RelayAddr: *relayAddr, RelayBase: base,
+		MaxRelayArtifact: *maxRelay,
 	})
 	log.Printf("orchd: relay=%q -> mode=%s public=%q", *relayFlag, m, pub)
 	if err != nil {

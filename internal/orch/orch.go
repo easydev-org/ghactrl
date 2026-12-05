@@ -44,6 +44,9 @@ type Config struct {
 	Cloudflared     string // path to cloudflared ("" => "cloudflared")
 	ChildMaxRuntime int    // seconds each child self-exits after (0 => 300)
 	CollectDir      string // default dir to save collected files
+	// MaxRelayArtifact is the largest single file pulled back THROUGH THE RELAY (default 8 MiB). Bigger
+	// files must be pushed by the job to ghcr / a release and declared with "uploaded: <uri>".
+	MaxRelayArtifact int64
 
 	// Mode picks WHERE THE RELAY LIVES - the one thing that differs between the architectures:
 	//
@@ -114,6 +117,9 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	}
 	if cfg.CollectDir == "" {
 		cfg.CollectDir = "artifacts"
+	}
+	if cfg.MaxRelayArtifact <= 0 {
+		cfg.MaxRelayArtifact = 8 << 20
 	}
 
 	// external: no embedded relay at all - the whole control surface is the remote relay server.
@@ -261,15 +267,18 @@ type JobResult struct {
 	Output    []string       `json:"output,omitempty"`
 	Results   []string       `json:"results,omitempty"`
 	Stages    []string       `json:"stages,omitempty"`
-	Artifacts []ArtifactInfo `json:"artifacts,omitempty"`
+	Artifacts []ArtifactInfo `json:"artifacts,omitempty"` // small files pulled over the relay
+	Uploaded  []string       `json:"uploaded,omitempty"`  // large files the job pushed to ghcr/release
 }
 
 // ArtifactInfo is one file pulled back over the agent.
 type ArtifactInfo struct {
-	Remote string `json:"remote"`
-	Local  string `json:"local"`
-	Bytes  int64  `json:"bytes"`
-	Sha256 string `json:"sha256"`
+	Remote  string `json:"remote"`
+	Local   string `json:"local"`
+	Bytes   int64  `json:"bytes"`
+	Sha256  string `json:"sha256"`
+	Skipped bool   `json:"skipped,omitempty"` // too big for the relay; use uploaded: (ghcr/release) instead
+	Note    string `json:"note,omitempty"`
 }
 
 // Run sends one job to a child's agent and waits for it, collecting any declared artifacts.
@@ -318,11 +327,24 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 			res.Results = append(res.Results, strings.TrimSpace(strings.TrimPrefix(t, "RESULT:")))
 		case strings.HasPrefix(t, "stage:"):
 			res.Stages = append(res.Stages, strings.TrimSpace(strings.TrimPrefix(t, "stage:")))
+		case strings.HasPrefix(t, "uploaded:"):
+			// The job pushed a large file to ghcr/a release itself; we only record the URI, never pull it
+			// through the relay.
+			res.Uploaded = append(res.Uploaded, strings.TrimSpace(strings.TrimPrefix(t, "uploaded:")))
 		}
 	}
 
-	// Collect artifacts declared with "artifact: <path>".
+	// Collect SMALL artifacts declared with "artifact: <path>", but never drag a big file through the
+	// relay: if it is over MaxRelayArtifact, skip it and tell the caller to use uploaded: instead.
 	for _, remote := range parseArtifacts(lines) {
+		if sz, ok := s.remoteSize(cl, remote); ok && sz > s.cfg.MaxRelayArtifact {
+			res.Artifacts = append(res.Artifacts, ArtifactInfo{
+				Remote: remote, Bytes: sz, Skipped: true,
+				Note: fmt.Sprintf("%d bytes > %d relay cap; push it to ghcr/a release and print 'uploaded: <uri>'", sz, s.cfg.MaxRelayArtifact),
+			})
+			log.Printf("orch: %s artifact %s is %d bytes, over the %d relay cap; skipped", jobname, remote, sz, s.cfg.MaxRelayArtifact)
+			continue
+		}
 		a, err := s.pullArtifact(cl, jobname, remote)
 		if err != nil {
 			log.Printf("orch: %s artifact %s: %v", jobname, remote, err)
@@ -331,6 +353,15 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 		res.Artifacts = append(res.Artifacts, *a)
 	}
 	return res, nil
+}
+
+// remoteSize stats a path on the child (so we can refuse to pull an oversized file over the relay).
+func (s *Server) remoteSize(cl *client.Client, path string) (int64, bool) {
+	st, err := cl.Stat(context.Background(), path)
+	if err != nil {
+		return 0, false
+	}
+	return int64(st.Size), true
 }
 
 func (s *Server) pullArtifact(cl *client.Client, jobname, remote string) (*ArtifactInfo, error) {
