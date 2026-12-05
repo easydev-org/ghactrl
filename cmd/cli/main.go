@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -297,32 +298,18 @@ func cmdOperator(cfg *config.Config, args []string) {
 	}
 
 	cid := 0
-	sendCmd := func(line string) {
+	sendCmd := func(line string) string {
 		cid++
-		b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Cmd{Cmd: &pb.Cmd{Id: fmt.Sprint(cid), Line: line}}})
+		id := fmt.Sprint(cid)
+		b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Cmd{Cmd: &pb.Cmd{Id: id, Line: line}}})
 		c.WriteMessage(websocket.BinaryMessage, b)
+		return id
 	}
-	pumpOut := func() {
-		for {
-			_, msg, err := c.ReadMessage()
-			if err != nil {
-				return
-			}
-			var f pb.Frame
-			if proto.Unmarshal(msg, &f) != nil {
-				continue
-			}
-			switch {
-			case f.GetState() != nil:
-				if st := f.GetState(); st.Runner {
-					fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", st.Who, st.Email)
-				}
-			case f.GetOut() != nil:
-				fmt.Print(f.GetOut().Stdout)
-				fmt.Fprintf(os.Stderr, "[exit %d]\n", f.GetOut().Exit)
-				return
-			}
-		}
+	// printOut shows one command's result. The agent runs commands concurrently and labels each reply
+	// with the command's Id, so a reply for some other (still running) command is never mistaken for ours.
+	printOut := func(o *pb.Out) {
+		fmt.Print(o.Stdout)
+		fmt.Fprintf(os.Stderr, "[exit %d]\n", o.Exit)
 	}
 	c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	for {
@@ -339,18 +326,68 @@ func cmdOperator(cfg *config.Config, args []string) {
 	c.SetReadDeadline(time.Time{})
 
 	if *exec != "" {
-		sendCmd(*exec)
-		pumpOut()
-		return
+		want := sendCmd(*exec)
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "read:", err)
+				os.Exit(1)
+			}
+			var f pb.Frame
+			if proto.Unmarshal(msg, &f) != nil {
+				continue
+			}
+			if f.GetState() != nil && f.GetState().Runner {
+				fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", f.GetState().Who, f.GetState().Email)
+				continue
+			}
+			if o := f.GetOut(); o != nil && o.Id == want {
+				printOut(o)
+				return
+			}
+		}
 	}
-	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave)")
+
+	// Interactive: a reader goroutine prints each result as soon as it arrives, so the operator can
+	// fire off several commands (or a backgrounded one) without waiting for the previous reply.
+	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave); commands run concurrently")
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	go func() {
+		defer close(done)
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var f pb.Frame
+			if proto.Unmarshal(msg, &f) != nil {
+				continue
+			}
+			switch {
+			case f.GetState() != nil:
+				if st := f.GetState(); st.Runner {
+					fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", st.Who, st.Email)
+				}
+			case f.GetOut() != nil:
+				printOut(f.GetOut())
+				wg.Done()
+			}
+		}
+	}()
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
 		if sc.Text() == "" {
 			continue
 		}
+		wg.Add(1)
 		sendCmd(sc.Text())
-		pumpOut()
+	}
+	// stdin closed: wait for every command we sent to report, then leave.
+	wg.Wait()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
 	}
 }
 

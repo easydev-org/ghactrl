@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.3
+          release: v0.0.4
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "3300"
 ```
@@ -42,7 +42,7 @@ runners for six OSes); an input runs exactly the one you ask for. Dispatch six t
 
 | input | meaning |
 |---|---|
-| `release` | the ghactrl release to download the agent from (e.g. `v0.0.3`) |
+| `release` | the ghactrl release to download the agent from (e.g. `v0.0.4`) |
 | `proxy-target` | optional local service to publish, e.g. `http://localhost:8080` |
 | `max-seconds` | foreground cap (0 = none; the workflow's `timeout-minutes` still bounds it) |
 | `detach` | `false` (default, foreground, portable) or `true` (background; POSIX `setsid` + a holding `sleep`) |

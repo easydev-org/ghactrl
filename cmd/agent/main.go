@@ -73,10 +73,15 @@ func run(base, job, secret, inst string, getTgt func() string, setTgt func(strin
 	defer conn.Close()
 	conn.SetReadLimit(32 << 20)
 
+	// Several commands may run at once (each in its own goroutine), so every write to the single
+	// WebSocket must be serialized: concurrent WriteMessage calls corrupt frames.
+	var writeMu sync.Mutex
 	send := func(f *pb.Frame) {
 		b, _ := proto.Marshal(f)
+		writeMu.Lock()
 		_ = conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 		_ = conn.WriteMessage(websocket.BinaryMessage, b)
+		writeMu.Unlock()
 	}
 
 	for {
@@ -106,8 +111,13 @@ func run(base, job, secret, inst string, getTgt func() string, setTgt func(strin
 			send(&pb.Frame{Payload: &pb.Frame_Ack{Ack: &pb.ProxyAck{Target: nt}}})
 		case f.GetCmd() != nil:
 			c := f.GetCmd()
-			out, code := runLine(c.Line, c.Cwd)
-			send(&pb.Frame{Payload: &pb.Frame_Out{Out: &pb.Out{Id: c.Id, Stdout: out, Exit: int32(code)}}})
+			// Run each command in its own goroutine so a long (or backgrounded) command never blocks the
+			// read loop: a second operator line is handled immediately, and its Out comes back keyed by the
+			// command's Id. send() is serialized, so concurrent replies are safe.
+			go func(c *pb.Cmd) {
+				out, code := runLine(c.Line, c.Cwd)
+				send(&pb.Frame{Payload: &pb.Frame_Out{Out: &pb.Out{Id: c.Id, Stdout: out, Exit: int32(code)}}})
+			}(c)
 		case f.GetHttp() != nil:
 			h := f.GetHttp()
 			status, hdrs, body := forwardTo(getTgt(), h)
@@ -177,19 +187,30 @@ func runLine(line, cwd string) (string, int) {
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
-	err := cmd.Run()
+	// IMPORTANT: write to real files, not to an in-memory bytes.Buffer. With a non-*os.File Writer,
+	// os/exec creates a pipe and copies it in a goroutine, and cmd.Run waits for that copy to hit EOF.
+	// A backgrounded grandchild (`nohup ... &`) inherits the pipe's write end and keeps it open forever,
+	// so Run would block long after the shell itself exited. Files have no such EOF dependency: Run
+	// returns as soon as the direct child (the shell) exits, however long the background job lives.
+	f, err := os.CreateTemp("", "ghactrl-out-*")
+	if err != nil {
+		return "agent: " + err.Error(), 127
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	cmd.Stdout, cmd.Stderr = f, f
+	err = cmd.Run()
+	out, _ := os.ReadFile(f.Name())
 	code := 0
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			code = ee.ExitCode()
 		} else {
-			buf.WriteString("\nagent: " + err.Error())
+			out = append(out, []byte("\nagent: "+err.Error())...)
 			code = 127
 		}
 	}
-	return buf.String(), code
+	return string(out), code
 }
 
 func mustCwd() string { c, _ := os.Getwd(); return c }
