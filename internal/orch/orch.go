@@ -435,7 +435,7 @@ func (s *Server) Finish(ctx context.Context, jobname string) error {
 	}
 	defer raw.Close()
 	defer cl.Close()
-	fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	fctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	if err := cl.Ping(fctx); err != nil {
 		// the agent is already gone (it exited, or the run ended): that is a finished child, not an error.
