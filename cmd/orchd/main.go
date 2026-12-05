@@ -22,7 +22,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/easydev-org/ghactrl/internal/orch"
@@ -183,6 +185,19 @@ func main() {
 
 	log.Printf("control API on %s", ctrlURL)
 	fmt.Printf("GHA_CONTROL=%s\n", ctrlURL)
+
+	// On SIGTERM/SIGINT (the orchestrator job was cancelled), cancel every child run before exiting, so
+	// none is left running. This is the guarantee that cancelling orchd cancels the whole fan-out.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		log.Printf("orchd: signal received; cancelling all children")
+		srv.CancelAll()
+		srv.Close()
+		os.Exit(143)
+	}()
+
 	if err := http.Serve(ln, mux); err != nil {
 		log.Fatal(err)
 	}
