@@ -46,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.4
+          release: v0.0.5
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "3300"
 `
