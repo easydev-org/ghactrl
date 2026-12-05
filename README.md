@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.8
+          release: v0.0.9
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "3300"    # the step IS the console; it runs in the foreground until this cap
 ```
