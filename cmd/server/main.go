@@ -129,8 +129,10 @@ func (st *store) identityFor(jobname string) (user, bool) {
 	if !ok {
 		return user{}, false
 	}
-	u, ok := st.users[name]
-	return u, ok
+	// The jobname is known once dispatched; the display identity may not be registered yet, in which
+	// case it is simply empty (the agent then keeps its own git config).
+	u := st.users[name]
+	return u, true
 }
 
 // ---- websocket plumbing -----------------------------------------------------------------
