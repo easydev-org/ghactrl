@@ -529,8 +529,15 @@ func cancelRun(token, repo string, runID int64) error {
 	return nil
 }
 
+func wsURLOf(base string) string {
+	b := strings.TrimRight(base, "/")
+	b = strings.Replace(b, "https://", "wss://", 1)
+	b = strings.Replace(b, "http://", "ws://", 1)
+	return b
+}
+
 func dial(base, job, key string) (*client.Client, *websocket.Conn, error) {
-	u := strings.Replace(base, "http://", "ws://", 1) + "/ws?role=operator&jobname=" + job
+	u := wsURLOf(base) + "/ws?role=operator&jobname=" + job
 	h := http.Header{}
 	if key != "" {
 		h.Set("Authorization", "Bearer "+key)
