@@ -28,6 +28,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -44,6 +45,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/easydev-org/agentkit/client"
+	"github.com/easydev-org/agentkit/ws"
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/easydev-org/ghactrl/protocol/gen"
@@ -188,17 +192,44 @@ func (p *peer) sendFrame(f *pb.Frame) {
 // job is one jobname's session: at most one agent, one operator (control) and one proxy bridge, plus
 // in-flight proxy requests.
 type job struct {
-	mu       sync.Mutex
-	agent    *peer // control channel to the agent
-	agentID  string
-	operator *peer // control channel to the operator
-	proxy    *peer // the agent's HTTP bridge
-	proxyAck map[string]chan *pb.ProxyAck
-	label    string // the runner's own label (e.g. its OS), reported at connect
-	who      string
-	email    string
-	avatar   string
-	pending  map[string]chan *pb.HttpResp
+	mu        sync.Mutex
+	agent     *peer // control channel to the agent
+	agentID   string
+	operators map[*peer]struct{} // control channels to operators (>=1; several may watch/drive)
+	proxy     *peer              // the agent's HTTP bridge
+	proxyAck  map[string]chan *pb.ProxyAck
+	label     string // the runner's own label (e.g. its OS), reported at connect
+	who       string
+	email     string
+	avatar    string
+	pending   map[string]chan *pb.HttpResp
+}
+
+func (j *job) addOperator(p *peer) {
+	j.mu.Lock()
+	if j.operators == nil {
+		j.operators = map[*peer]struct{}{}
+	}
+	j.operators[p] = struct{}{}
+	j.mu.Unlock()
+}
+func (j *job) delOperator(p *peer) {
+	j.mu.Lock()
+	delete(j.operators, p)
+	n := len(j.operators)
+	j.mu.Unlock()
+	_ = n
+}
+func (j *job) broadcast(b []byte) {
+	j.mu.Lock()
+	ops := make([]*peer, 0, len(j.operators))
+	for p := range j.operators {
+		ops = append(ops, p)
+	}
+	j.mu.Unlock()
+	for _, p := range ops {
+		p.enqueue(b)
+	}
 }
 
 func (j *job) deliver(id string, r *pb.HttpResp) {
@@ -263,7 +294,7 @@ func (r *relay) job(name string) *job {
 	defer r.mu.Unlock()
 	j := r.jobs[name]
 	if j == nil {
-		j = &job{pending: map[string]chan *pb.HttpResp{}, proxyAck: map[string]chan *pb.ProxyAck{}}
+		j = &job{pending: map[string]chan *pb.HttpResp{}, proxyAck: map[string]chan *pb.ProxyAck{}, operators: map[*peer]struct{}{}}
 		r.jobs[name] = j
 	}
 	return j
@@ -379,7 +410,7 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 			j.agentID = ""
 			j.label = ""
 		}
-		empty := j.agent == nil && j.operator == nil && j.proxy == nil
+		empty := j.agent == nil && len(j.operators) == 0 && j.proxy == nil
 		j.mu.Unlock()
 		p.close()
 		r.dropJobIfEmpty(name, j, empty)
@@ -391,13 +422,8 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 		if err != nil {
 			return
 		}
-		// VERBATIM: forward the agent's control bytes to the operator untouched.
-		j.mu.Lock()
-		op := j.operator
-		j.mu.Unlock()
-		if op != nil {
-			op.enqueue(msg)
-		}
+		// VERBATIM: forward the agent's control bytes to EVERY operator untouched (several may watch).
+		j.broadcast(msg)
 	}
 }
 
@@ -415,20 +441,13 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 	go p.writePump()
 
 	j := r.job(name)
-	j.mu.Lock()
-	if j.operator != nil {
-		j.operator.close()
-	}
-	j.operator = p
-	j.mu.Unlock()
+	j.addOperator(p)
 	log.Printf("operator joined job %q", name)
 
 	defer func() {
+		j.delOperator(p)
 		j.mu.Lock()
-		if j.operator == p {
-			j.operator = nil
-		}
-		empty := j.agent == nil && j.operator == nil && j.proxy == nil
+		empty := j.agent == nil && len(j.operators) == 0 && j.proxy == nil
 		j.mu.Unlock()
 		p.close()
 		r.dropJobIfEmpty(name, j, empty)
@@ -476,7 +495,7 @@ func (r *relay) serveProxy(w http.ResponseWriter, req *http.Request, name, ip st
 		if j.proxy == p {
 			j.proxy = nil
 		}
-		empty := j.agent == nil && j.operator == nil && j.proxy == nil
+		empty := j.agent == nil && len(j.operators) == 0 && j.proxy == nil
 		j.mu.Unlock()
 		p.close()
 		r.dropJobIfEmpty(name, j, empty)
@@ -725,6 +744,81 @@ func (rl *Relay) handleLease(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, map[string]any{"leased": len(in.Jobnames)})
 }
 
+// probeDial opens a READ-ONLY operator websocket to this relay for the given job, using the request's
+// own host so it works whether called on loopback or the public URL. It is used by /probe/*.
+func (r *relay) probeDial(req *http.Request, job string) (*client.Client, *websocket.Conn, error) {
+	scheme := "ws"
+	if req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https" {
+		scheme = "wss"
+	}
+	u := fmt.Sprintf("%s://%s/ws?role=operator&jobname=%s", scheme, req.Host, job)
+	h := http.Header{}
+	if r.opKey != "" {
+		h.Set("Authorization", "Bearer "+r.opKey)
+	}
+	c, _, err := websocket.DefaultDialer.Dial(u, h)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.SetReadLimit(32 << 20)
+	return client.New(ws.New(c), ""), c, nil
+}
+
+// /probe/jobs?jobname=J  ->  the list of jobs on that runner (metadata), read over the agent.
+func (rl *Relay) handleProbeJobs(w http.ResponseWriter, req *http.Request) {
+	name := req.URL.Query().Get("jobname")
+	if name == "" {
+		http.Error(w, "jobname required", http.StatusBadRequest)
+		return
+	}
+	cl, raw, err := rl.probeDial(req, name)
+	if err != nil {
+		http.Error(w, "connect: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer raw.Close()
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+	defer cancel()
+	jobs, err := cl.Jobs(ctx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"jobname": name, "jobs": jobs})
+}
+
+// /probe/job?jobname=J&id=I&since=N  ->  one job's state and output from byte `since` (tail it by
+// advancing since). This is the "see a running step live" API: the agent writes output to a file and
+// serves it by offset, so you read it WHILE the job runs - unlike GitHub Actions' step logs.
+func (rl *Relay) handleProbeJob(w http.ResponseWriter, req *http.Request) {
+	name := req.URL.Query().Get("jobname")
+	id := req.URL.Query().Get("id")
+	since := int64(0)
+	if v := req.URL.Query().Get("since"); v != "" {
+		fmt.Sscanf(v, "%d", &since)
+	}
+	if name == "" || id == "" {
+		http.Error(w, "jobname and id required", http.StatusBadRequest)
+		return
+	}
+	cl, raw, err := rl.probeDial(req, name)
+	if err != nil {
+		http.Error(w, "connect: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer raw.Close()
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+	defer cancel()
+	ji, err := cl.Job(ctx, id, since, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, 200, ji)
+}
+
 func (r *relay) handleIdent(w http.ResponseWriter, req *http.Request) {
 	u, ok := r.st.identityFor(req.URL.Query().Get("jobname"))
 	if !ok {
@@ -896,6 +990,8 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/ident", rl.handleIdent)
 	mux.HandleFunc("/agents", rl.handleAgents)
 	mux.HandleFunc("/lease", rl.handleLease)
+	mux.HandleFunc("/probe/jobs", rl.handleProbeJobs)
+	mux.HandleFunc("/probe/job", rl.handleProbeJob)
 	mux.HandleFunc("/ws", rl.handleWS)
 	mux.HandleFunc("/", rl.proxyHandler)
 	return mux
