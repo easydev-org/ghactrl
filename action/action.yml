@@ -22,7 +22,7 @@ branding:
 #         server:  { description: "wss://<relay>/ws", required: true }
 #   ...
 #   - uses: easydev-org/ghactrl/action@main
-#     with: { release: v0.0.9 }
+#     with: { release: v0.1.0 }
 #
 # The action reads those three from the DISPATCH INPUTS (not from `with:`), so a push/schedule can never
 # start a console and the secret cannot be hardcoded in the workflow file. It refuses any non-dispatch
@@ -38,9 +38,9 @@ branding:
 inputs:
   release:
     description: >-
-      The ghactrl release tag to download the agent from (e.g. v0.0.9), or a full base URL ending in /.
+      The ghactrl release tag to download the agent from (e.g. v0.1.0), or a full base URL ending in /.
     required: false
-    default: 'v0.0.9'
+    default: 'v0.1.0'
   repo:
     description: "the repository that publishes the agent binaries"
     required: false
@@ -83,6 +83,7 @@ runs:
         GHACTRL_MAX_SECONDS: ${{ inputs.max-seconds }}
         GHACTRL_LABEL: ${{ inputs.label }}
         GHACTRL_MAX_RUNTIME: ${{ inputs.max-runtime }}
+        GHACTRL_MAX_DOWNTIME: ${{ inputs.max-downtime }}
       run: |
         set -euo pipefail
         # MANUAL DISPATCH ONLY, and the three inputs must be present.
@@ -124,6 +125,7 @@ runs:
         args=(-server "$DISPATCH_SERVER" -job "$DISPATCH_JOBNAME" -secret "$DISPATCH_SECRET" -inst "$GHACTRL_INST")
         [ -n "${GHACTRL_LABEL:-}" ] && args+=(-label "$GHACTRL_LABEL")
         [ "${GHACTRL_MAX_RUNTIME:-0}" -gt 0 ] 2>/dev/null && args+=(-max-runtime "${GHACTRL_MAX_RUNTIME}s")
+        [ "${GHACTRL_MAX_DOWNTIME:-0}" -gt 0 ] 2>/dev/null && args+=(-max-downtime "${GHACTRL_MAX_DOWNTIME}s")
         [ -n "${GHACTRL_PROXY:-}" ] && args+=(-proxy "$GHACTRL_PROXY")
         logf="${RUNNER_TEMP:-/tmp}/ghactrl-agent.log"
         # FOREGROUND BY DEFAULT: the step IS the console - it blocks until the job ends. This is the one

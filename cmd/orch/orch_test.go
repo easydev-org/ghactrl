@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,7 @@ func TestOrchDrivesEachChildIndependently(t *testing.T) {
 		err   error
 	}
 	results := map[string]*res{"c-fast": {}, "c-slow": {}, "c-never": {}}
+	var mu sync.Mutex
 	done := make(chan struct{})
 	for _, name := range []string{"c-fast", "c-slow", "c-never"} {
 		name := name
@@ -78,7 +80,9 @@ func TestOrchDrivesEachChildIndependently(t *testing.T) {
 			orch := &orchClient{base: base, key: opKey}
 			c := &child{name: name}
 			driveChild(context.Background(), orch, name, "test", jobSpec{shell: "echo hi from " + name}, 8*time.Second, t.TempDir(), c)
+			mu.Lock()
 			results[name] = &res{ready: c.ready, exit: c.exit, err: c.err}
+			mu.Unlock()
 			done <- struct{}{}
 		}()
 	}

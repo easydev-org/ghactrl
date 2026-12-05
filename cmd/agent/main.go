@@ -46,6 +46,7 @@ func main() {
 	target := flag.String("proxy", "", "initial local target to publish, e.g. http://localhost:8080")
 	label := flag.String("label", os.Getenv("GHACTRL_LABEL"), "free label for this runner (e.g. its OS); shown by the relay /agents")
 	maxRun := flag.Duration("max-runtime", 0, "exit after this long (0 = forever); a child in a fan-out sets it so its job ends cleanly")
+	maxDown := flag.Duration("max-downtime", 90*time.Second, "exit if the relay is unreachable for this long (the orchestrator is gone)")
 	flag.Parse()
 	if *serverFlag == "" || *job == "" || *secret == "" {
 		log.Fatal("ghactrl-agent needs -server, -job and -secret")
@@ -78,12 +79,12 @@ func main() {
 	}
 
 	// Reconnect both channels with backoff forever.
-	go runControl(ctx, ag, controlURL, getTgt)
+	go runControl(ctx, ag, controlURL, getTgt, *maxDown)
 	runProxy(ctx, *serverFlag, *job, *secret, *inst, getTgt, setTgt)
 }
 
 // runControl dials the control WebSocket and serves agentkit over it, reconnecting with backoff.
-func runControl(ctx context.Context, ag *server.Agent, url string, getTgt func() string) {
+func runControl(ctx context.Context, ag *server.Agent, url string, getTgt func() string, maxDown time.Duration) {
 	dial := func(ctx context.Context) (io.ReadWriter, error) {
 		c, _, err := websocket.DefaultDialer.Dial(url, nil)
 		if err != nil {
@@ -92,7 +93,10 @@ func runControl(ctx context.Context, ag *server.Agent, url string, getTgt func()
 		c.SetReadLimit(32 << 20)
 		return ws.New(c), nil
 	}
-	_ = ag.Run(ctx, dial, server.RunOptions{Logf: log.Printf})
+	if err := ag.Run(ctx, dial, server.RunOptions{Logf: log.Printf, MaxDowntime: maxDown}); err != nil {
+		log.Printf("control channel ended: %v; agent exits", err)
+		os.Exit(0)
+	}
 }
 
 // runProxy dials the proxy WebSocket, serves relay Http frames to the local target, reconnecting.

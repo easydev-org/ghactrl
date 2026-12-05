@@ -59,12 +59,15 @@ type jobSpec struct {
 type child struct {
 	name      string
 	target    string
+	runID     int64 // the GitHub run id of this child (for cancel)
 	ready     bool
 	started   time.Time
 	out       []string
 	exit      int
 	err       error
 	artifacts []string // local paths where downloaded artifacts were saved
+	results   []string // lines the script emitted as "RESULT: ..." (explicit completion output)
+	stages    []string // lines "stage: <name>" the script emitted (for staged work)
 }
 
 func main() {
@@ -136,13 +139,37 @@ func main() {
 		}
 		inputs := map[string]string{"jobname": name, "secret": secret, "server": infoAddr, "os": t,
 			"max-runtime": fmt.Sprintf("%d", *childMax)}
-		if err := ghDispatch(*token, *repo, *workflow, *ref, inputs); err != nil {
+		runID, err := ghDispatch(*token, *repo, *workflow, *ref, inputs)
+		if err != nil {
 			log.Printf("child %s (%s): dispatch failed: %v", name, t, err)
 			continue
 		}
-		log.Printf("child %s dispatched for %s", name, t)
-		children = append(children, &child{name: name, target: t})
+		log.Printf("child %s dispatched for %s (run %d)", name, t, runID)
+		children = append(children, &child{name: name, target: t, runID: runID})
 	}
+
+	// Control API: a Python orchestration script (or a human) can cancel one child's runner by jobname
+	// with  POST http://<ctrl>/cancel?jobname=<name>  before it finishes. Backed by run ids.
+	ctrlPort := freePort()
+	go func() {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/cancel", func(w http.ResponseWriter, req *http.Request) {
+			name := req.URL.Query().Get("jobname")
+			for _, c := range children {
+				if c.name == name {
+					if err := cancelRun(*token, *repo, c.runID); err != nil {
+						http.Error(w, err.Error(), 500)
+						return
+					}
+					fmt.Fprintf(w, "cancelled %s (run %d)\n", name, c.runID)
+					return
+				}
+			}
+			http.Error(w, "no such child", 404)
+		})
+		http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", ctrlPort), mux)
+	}()
+	fmt.Printf("ORCH_CONTROL=http://127.0.0.1:%d/cancel\n", ctrlPort)
 
 	// 4. drive each child INDEPENDENTLY the moment it appears. No wait-for-all.
 	ctx, cancel := context.WithTimeout(context.Background(), *settle+*readyWait)
@@ -163,6 +190,15 @@ func main() {
 		go func(c *child) {
 			defer wg.Done()
 			driveChild(ctx, orch, c.name, c.target, spec, *readyWait, *collectDir, c)
+			// C: the runner has finished its work (and its artifact, if any, is collected). Cancel its
+			// GitHub run so the runner is released NOW instead of waiting for max-runtime.
+			if c.ready && c.runID != 0 {
+				if err := cancelRun(*token, *repo, c.runID); err != nil {
+					log.Printf("child %s: cancel run %d: %v", c.name, c.runID, err)
+				} else {
+					log.Printf("child %s: cancelled run %d (runner released)", c.name, c.runID)
+				}
+			}
 		}(c)
 	}
 	wg.Wait()
@@ -171,7 +207,8 @@ func main() {
 	var rows []reportRow
 	ok := 0
 	for _, c := range children {
-		row := reportRow{Jobname: c.name, Target: c.target, Ready: c.ready, Exit: c.exit, Output: c.out}
+		row := reportRow{Jobname: c.name, Target: c.target, Ready: c.ready, Exit: c.exit, Output: c.out,
+			Results: c.results, Stages: c.stages}
 		for _, local := range c.artifacts {
 			row.Artifacts = append(row.Artifacts, artifactInfo{
 				Remote: filepath.Base(local), Local: local, Bytes: fileSize(local), Sha256: sha256File(local)})
@@ -264,6 +301,14 @@ func driveChild(ctx context.Context, orch *orchClient, name, target string, spec
 	// Collect artifacts the script declared with lines "artifact: <remote-path>". We pull each with
 	// agentkit's streamed file transfer (Download), over the SAME agent connection — no GitHub
 	// artifact, no release, nothing but our own system. Save under <collectDir>/<child>/<base>.
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "RESULT:") {
+			c.results = append(c.results, strings.TrimSpace(strings.TrimPrefix(t, "RESULT:")))
+		} else if strings.HasPrefix(t, "stage:") {
+			c.stages = append(c.stages, strings.TrimSpace(strings.TrimPrefix(t, "stage:")))
+		}
+	}
 	remotes := parseArtifacts(lines)
 	if len(remotes) == 0 {
 		return
@@ -379,7 +424,10 @@ func (o *orchClient) agentReady(jobname string) (bool, error) {
 
 // ---- github dispatch --------------------------------------------------------------------
 
-func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) error {
+func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) (int64, error) {
+	// Remember the newest run before dispatch so we can identify ours afterwards.
+	before := newestRunID(token, repo, workflow)
+
 	body, _ := json.Marshal(map[string]any{"ref": ref, "inputs": inputs})
 	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", repo, workflow)
 	req, _ := http.NewRequest("POST", url, bytes.NewReader(body))
@@ -388,12 +436,63 @@ func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) err
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("dispatch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return 0, fmt.Errorf("dispatch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	// Find our run (the newest for this workflow with id > before), for up to ~30s.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if id := newestRunID(token, repo, workflow); id > before {
+			return id, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return 0, nil // dispatched but we could not learn the id; cancel fallback is best-effort
+}
+
+// newestRunID returns the largest run id for the workflow (0 if unknown).
+func newestRunID(token, repo, workflow string) int64 {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/runs?per_page=1", repo, workflow)
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Runs []struct {
+			ID int64 `json:"id"`
+		} `json:"workflow_runs"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil || len(out.Runs) == 0 {
+		return 0
+	}
+	return out.Runs[0].ID
+}
+
+// cancelRun cancels a child run (best effort). Same-repo, the orchestrator's GITHUB_TOKEN may do this.
+func cancelRun(token, repo string, runID int64) error {
+	if runID == 0 {
+		return nil
+	}
+	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/runs/%d/cancel", repo, runID)
+	req, _ := http.NewRequest("POST", url, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("cancel HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 	return nil
 }
@@ -542,6 +641,8 @@ type reportRow struct {
 	Target    string         `json:"target"`
 	Ready     bool           `json:"ready"`
 	Exit      int            `json:"exit"`
+	Results   []string       `json:"results,omitempty"`
+	Stages    []string       `json:"stages,omitempty"`
 	Output    []string       `json:"output,omitempty"`
 	Artifacts []artifactInfo `json:"artifacts,omitempty"`
 	Error     string         `json:"error,omitempty"`
