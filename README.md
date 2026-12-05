@@ -132,13 +132,43 @@ GitHub to start the workflow. The `jobname` must be unused (a repeat is refused)
 ### 5. Drive it from your machine
 
 ```sh
-ghactrl-cli operator --job myjob --exec "uname -a"       # Linux/macOS
+ghactrl-cli operator --job myjob --exec "uname -a"       # Linux/macOS: run and show output
 ghactrl-cli operator --job myjob --exec "systeminfo"      # Windows (cmd syntax)
 ghactrl-cli operator --job myjob                          # interactive
 ```
 
 This is the whole point: the operator drives the agent **regardless of the runner's OS or CPU** — Windows,
 macOS (Apple Silicon or Intel) and Linux agents all dial the same server and are driven the same way.
+
+#### Commands are tasks (native async)
+
+Every line is started as a **task**: the agent replies at once with a task id, runs it in its own
+process group, writes its output to a file, and you can read/stop it by id — while it runs or after.
+So a long command, or a `nohup … &` background job, never blocks you and never blocks another command.
+
+```sh
+# start a task and get its id immediately (prints the id on stdout)
+id=$(ghactrl-cli run --job myjob --line "make -j8 2>&1")
+
+# list every task on the job
+ghactrl-cli task ls --job myjob
+#   t3f9k2   running  exit=0    pid=12345  make -j8 2>&1
+
+# read a task's output by id (streams as it grows; prints from the start)
+ghactrl-cli task logs --job myjob --id "$id"
+
+# one-shot state + all output so far (works while running)
+ghactrl-cli task get --job myjob --id "$id"
+
+# stop it (kills the whole process group, children included)
+ghactrl-cli task kill --job myjob --id "$id"
+
+# start and wait in one call (what `operator --exec` does)
+ghactrl-cli run --job myjob --line "df -h" --wait
+```
+
+`operator --exec` is just sugar for `run --wait`, and interactive `operator` starts one task per line
+and prints each result as it finishes — several can run at once.
 
 ### 6. Publish a service running inside the job (optional)
 
@@ -186,6 +216,8 @@ register [--name N --email E --avatar U]
 install-workflow [--dir REPO] [--name console.yml] [--force]
 dispatch --job J [--user U] [--target T | --repo R --workflow W] [--os LABEL] [--server S] [--token T] [--input K=V ...]
 operator --job J [--exec L] [--setproxy TARGET] [--server S]
+run --job J --line L [--cwd D] [--wait] [--server S]     start a task; print its id (async)
+task ls|get|kill|logs --job J [--id ID] [--server S]     inspect/stop a task by id
 ```
 
 Every flag overrides the config file for that one run.
@@ -200,8 +232,10 @@ Every flag overrides the config file for that one run.
   public subdomain for the proxy.
 - A dispatch prints the jobname, secret, address and expiry before it calls GitHub, so a failed dispatch
   does not lose the secret.
-- **Commands run concurrently.** Each operator line executes in its own goroutine and its result comes
-  back keyed by command id, so a long command (or a backgrounded one) never blocks the next. A line like
-  `nohup python3 job.py >log 2>&1 & echo started` returns immediately with `started` — the agent does
-  not wait for the background process. (The agent captures output to a file, not a pipe, so a background
-  grandchild holding the write end cannot stall it.)
+- **Every command is an async task.** Starting a line returns a task id at once; the command runs in its
+  own process group and writes output to a file, so you read it by id (`task logs/get`) and can kill it
+  (`task kill`, which takes the whole process tree) — while it runs or after. Long commands and
+  `nohup … &` background jobs never block the agent or another command: `nohup python3 job.py >log 2>&1 &
+  echo started` returns `started` immediately (output goes to a file, not a pipe, so a background
+  grandchild holding the write end cannot stall it). Tasks live for the life of the agent process, so
+  their results survive a reconnect.

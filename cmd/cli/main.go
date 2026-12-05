@@ -43,6 +43,10 @@ func main() {
 		cmdDispatch(cfg, os.Args[2:])
 	case "operator":
 		cmdOperator(cfg, os.Args[2:])
+	case "run":
+		cmdRun(cfg, os.Args[2:])
+	case "task":
+		cmdTask(cfg, os.Args[2:])
 	case "install-workflow":
 		cmdInstallWorkflow(os.Args[2:])
 	default:
@@ -60,6 +64,8 @@ func usage() {
   register [--name N --email E --avatar U]
   dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T]
   operator --job J [--exec L] [--setproxy TARGET] [--server S]
+  run --job J --line L [--cwd D] [--wait]        start a task; print its id (async)
+  task ls|get|kill|logs --job J [--id ID]        inspect/stop a task by id
   install-workflow [--dir REPO] [--name console.yml] [--force]   write the console workflow into a repo
 
 Every flag overrides the config file (~/.config/ghactrl/config).`)
@@ -297,98 +303,66 @@ func cmdOperator(cfg *config.Config, args []string) {
 		}
 	}
 
-	cid := 0
-	sendCmd := func(line string) string {
-		cid++
-		id := fmt.Sprint(cid)
-		b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Cmd{Cmd: &pb.Cmd{Id: id, Line: line}}})
-		c.WriteMessage(websocket.BinaryMessage, b)
-		return id
+	tc := &taskConn{c: c}
+	if err := tc.waitAgent(); err != nil {
+		fmt.Fprintln(os.Stderr, "no agent in job:", err)
+		os.Exit(1)
 	}
-	// printOut shows one command's result. The agent runs commands concurrently and labels each reply
-	// with the command's Id, so a reply for some other (still running) command is never mistaken for ours.
-	printOut := func(o *pb.Out) {
-		fmt.Print(o.Stdout)
-		fmt.Fprintf(os.Stderr, "[exit %d]\n", o.Exit)
-	}
-	c.SetReadDeadline(time.Now().Add(30 * time.Second))
-	for {
-		_, msg, err := c.ReadMessage()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "no agent in job:", err)
-			os.Exit(1)
-		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) == nil && f.GetState() != nil && f.GetState().Runner {
-			break
-		}
-	}
-	c.SetReadDeadline(time.Time{})
 
 	if *exec != "" {
-		want := sendCmd(*exec)
-		for {
-			_, msg, err := c.ReadMessage()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "read:", err)
-				os.Exit(1)
-			}
-			var f pb.Frame
-			if proto.Unmarshal(msg, &f) != nil {
-				continue
-			}
-			if f.GetState() != nil && f.GetState().Runner {
-				fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", f.GetState().Who, f.GetState().Email)
-				continue
-			}
-			if o := f.GetOut(); o != nil && o.Id == want {
-				printOut(o)
-				return
-			}
+		id := newTaskID()
+		ack, err := tc.start(id, *exec, "")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "start:", err)
+			os.Exit(1)
 		}
+		fmt.Fprintf(os.Stderr, "task %s started (pid %d)\n", ack.Id, ack.Pid)
+		ti, err := tc.follow(id)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "follow:", err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "[exit %d]\n", ti.Exit)
+		os.Exit(int(ti.Exit))
 	}
 
-	// Interactive: a reader goroutine prints each result as soon as it arrives, so the operator can
-	// fire off several commands (or a backgrounded one) without waiting for the previous reply.
-	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave); commands run concurrently")
-	done := make(chan struct{})
-	var wg sync.WaitGroup
-	go func() {
-		defer close(done)
-		for {
-			_, msg, err := c.ReadMessage()
-			if err != nil {
-				return
-			}
-			var f pb.Frame
-			if proto.Unmarshal(msg, &f) != nil {
-				continue
-			}
-			switch {
-			case f.GetState() != nil:
-				if st := f.GetState(); st.Runner {
-					fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", st.Who, st.Email)
-				}
-			case f.GetOut() != nil:
-				printOut(f.GetOut())
-				wg.Done()
-			}
-		}
-	}()
+	// Interactive: each line starts a task and follows it in its own goroutine, so several commands
+	// (or a long/backgrounded one) can run at once without blocking the prompt.
+	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave); each line becomes a task")
 	sc := bufio.NewScanner(os.Stdin)
+	var wg sync.WaitGroup
 	for sc.Scan() {
-		if sc.Text() == "" {
+		line := sc.Text()
+		if line == "" {
 			continue
 		}
+		id := newTaskID()
+		ack, err := tc.start(id, line, "")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "start:", err)
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "[task %s pid %d]\n", ack.Id, ack.Pid)
 		wg.Add(1)
-		sendCmd(sc.Text())
+		go func(id string) {
+			defer wg.Done()
+			for {
+				ti, err := tc.get(id)
+				if err != nil {
+					return
+				}
+				if ti.State != "running" {
+					if ti.Output != "" {
+						fmt.Printf("--- %s (exit %d) ---\n%s", id, ti.Exit, ti.Output)
+					}
+					fmt.Fprintf(os.Stderr, "[task %s exit %d]\n", id, ti.Exit)
+					return
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+		}(id)
 	}
-	// stdin closed: wait for every command we sent to report, then leave.
 	wg.Wait()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
 }
 
 func dialOperator(server, job string) (*websocket.Conn, error) {

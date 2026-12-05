@@ -47,6 +47,12 @@ type Frame struct {
 	//	*Frame_Ping
 	//	*Frame_Setproxy
 	//	*Frame_Ack
+	//	*Frame_Taskack
+	//	*Frame_Taskget
+	//	*Frame_Tasklist
+	//	*Frame_Taskkill
+	//	*Frame_Taskinfo
+	//	*Frame_Taskinfos
 	Payload       isFrame_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -188,6 +194,60 @@ func (x *Frame) GetAck() *ProxyAck {
 	return nil
 }
 
+func (x *Frame) GetTaskack() *TaskAck {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Taskack); ok {
+			return x.Taskack
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetTaskget() *TaskGet {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Taskget); ok {
+			return x.Taskget
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetTasklist() *TaskList {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Tasklist); ok {
+			return x.Tasklist
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetTaskkill() *TaskKill {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Taskkill); ok {
+			return x.Taskkill
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetTaskinfo() *TaskInfo {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Taskinfo); ok {
+			return x.Taskinfo
+		}
+	}
+	return nil
+}
+
+func (x *Frame) GetTaskinfos() *TaskInfos {
+	if x != nil {
+		if x, ok := x.Payload.(*Frame_Taskinfos); ok {
+			return x.Taskinfos
+		}
+	}
+	return nil
+}
+
 type isFrame_Payload interface {
 	isFrame_Payload()
 }
@@ -236,6 +296,31 @@ type Frame_Ack struct {
 	Ack *ProxyAck `protobuf:"bytes,11,opt,name=ack,proto3,oneof"` // runner -> operator: the new target is in effect
 }
 
+type Frame_Taskack struct {
+	// --- async tasks: a Cmd starts a TASK, identified by its id; the result is looked up by that id ---
+	Taskack *TaskAck `protobuf:"bytes,12,opt,name=taskack,proto3,oneof"` // runner -> operator: the task started (id, pid); do not wait for it
+}
+
+type Frame_Taskget struct {
+	Taskget *TaskGet `protobuf:"bytes,13,opt,name=taskget,proto3,oneof"` // operator -> runner: report one task
+}
+
+type Frame_Tasklist struct {
+	Tasklist *TaskList `protobuf:"bytes,14,opt,name=tasklist,proto3,oneof"` // operator -> runner: report every task
+}
+
+type Frame_Taskkill struct {
+	Taskkill *TaskKill `protobuf:"bytes,15,opt,name=taskkill,proto3,oneof"` // operator -> runner: stop one task (and its process group)
+}
+
+type Frame_Taskinfo struct {
+	Taskinfo *TaskInfo `protobuf:"bytes,16,opt,name=taskinfo,proto3,oneof"` // runner -> operator: one task's state and output
+}
+
+type Frame_Taskinfos struct {
+	Taskinfos *TaskInfos `protobuf:"bytes,17,opt,name=taskinfos,proto3,oneof"` // runner -> operator: the reply to TaskList
+}
+
 func (*Frame_Attached) isFrame_Payload() {}
 
 func (*Frame_State) isFrame_Payload() {}
@@ -257,6 +342,18 @@ func (*Frame_Ping) isFrame_Payload() {}
 func (*Frame_Setproxy) isFrame_Payload() {}
 
 func (*Frame_Ack) isFrame_Payload() {}
+
+func (*Frame_Taskack) isFrame_Payload() {}
+
+func (*Frame_Taskget) isFrame_Payload() {}
+
+func (*Frame_Tasklist) isFrame_Payload() {}
+
+func (*Frame_Taskkill) isFrame_Payload() {}
+
+func (*Frame_Taskinfo) isFrame_Payload() {}
+
+func (*Frame_Taskinfos) isFrame_Payload() {}
 
 type Attached struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -502,7 +599,7 @@ func (x *Ready) GetTarget() string {
 
 type Cmd struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`     // opaque; echoed in Out
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`     // the task id: the caller chooses it, and every task frame references it
 	Line          string                 `protobuf:"bytes,2,opt,name=line,proto3" json:"line,omitempty"` // the shell line
 	Cwd           string                 `protobuf:"bytes,3,opt,name=cwd,proto3" json:"cwd,omitempty"`   // optional working directory
 	unknownFields protoimpl.UnknownFields
@@ -620,6 +717,348 @@ func (x *Out) GetExit() int32 {
 	return 0
 }
 
+// ---------------------------------------------------------------------------------------------
+// ASYNC TASKS. A Cmd starts a task and is acknowledged at once with TaskAck (not with its output).
+// The task runs on its own, writing output to a file; the operator reads that output by id with
+// TaskGet (or lists all with TaskList). A task lives on the agent for the life of the process, so
+// its result survives a reconnect. TaskInfo.State is "running", "done" or "killed".
+// ---------------------------------------------------------------------------------------------
+type TaskAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Pid           int64                  `protobuf:"varint,2,opt,name=pid,proto3" json:"pid,omitempty"` // the shell's pid (0 if it never started)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskAck) Reset() {
+	*x = TaskAck{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskAck) ProtoMessage() {}
+
+func (x *TaskAck) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskAck.ProtoReflect.Descriptor instead.
+func (*TaskAck) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *TaskAck) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TaskAck) GetPid() int64 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+type TaskGet struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Since         int64                  `protobuf:"varint,2,opt,name=since,proto3" json:"since,omitempty"` // return output only from this byte offset (for cheap tailing); 0 = from the start
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskGet) Reset() {
+	*x = TaskGet{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskGet) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskGet) ProtoMessage() {}
+
+func (x *TaskGet) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskGet.ProtoReflect.Descriptor instead.
+func (*TaskGet) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *TaskGet) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TaskGet) GetSince() int64 {
+	if x != nil {
+		return x.Since
+	}
+	return 0
+}
+
+type TaskList struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskList) Reset() {
+	*x = TaskList{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskList) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskList) ProtoMessage() {}
+
+func (x *TaskList) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskList.ProtoReflect.Descriptor instead.
+func (*TaskList) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{9}
+}
+
+type TaskKill struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskKill) Reset() {
+	*x = TaskKill{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskKill) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskKill) ProtoMessage() {}
+
+func (x *TaskKill) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskKill.ProtoReflect.Descriptor instead.
+func (*TaskKill) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *TaskKill) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type TaskInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Line          string                 `protobuf:"bytes,2,opt,name=line,proto3" json:"line,omitempty"`
+	State         string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`                                 // "running" | "done" | "killed"
+	Exit          int32                  `protobuf:"varint,4,opt,name=exit,proto3" json:"exit,omitempty"`                                  // valid when state != "running"
+	Output        string                 `protobuf:"bytes,5,opt,name=output,proto3" json:"output,omitempty"`                               // everything captured so far (truncated if very large; see OutputBytes)
+	OutputBytes   int64                  `protobuf:"varint,6,opt,name=output_bytes,json=outputBytes,proto3" json:"output_bytes,omitempty"` // the true byte length of the captured output
+	Truncated     bool                   `protobuf:"varint,7,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	StartedUnix   int64                  `protobuf:"varint,8,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
+	Pid           int64                  `protobuf:"varint,9,opt,name=pid,proto3" json:"pid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskInfo) Reset() {
+	*x = TaskInfo{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskInfo) ProtoMessage() {}
+
+func (x *TaskInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskInfo.ProtoReflect.Descriptor instead.
+func (*TaskInfo) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TaskInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TaskInfo) GetLine() string {
+	if x != nil {
+		return x.Line
+	}
+	return ""
+}
+
+func (x *TaskInfo) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *TaskInfo) GetExit() int32 {
+	if x != nil {
+		return x.Exit
+	}
+	return 0
+}
+
+func (x *TaskInfo) GetOutput() string {
+	if x != nil {
+		return x.Output
+	}
+	return ""
+}
+
+func (x *TaskInfo) GetOutputBytes() int64 {
+	if x != nil {
+		return x.OutputBytes
+	}
+	return 0
+}
+
+func (x *TaskInfo) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+func (x *TaskInfo) GetStartedUnix() int64 {
+	if x != nil {
+		return x.StartedUnix
+	}
+	return 0
+}
+
+func (x *TaskInfo) GetPid() int64 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+type TaskInfos struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Tasks         []*TaskInfo            `protobuf:"bytes,1,rep,name=tasks,proto3" json:"tasks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskInfos) Reset() {
+	*x = TaskInfos{}
+	mi := &file_protocol_ghactrl_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskInfos) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskInfos) ProtoMessage() {}
+
+func (x *TaskInfos) ProtoReflect() protoreflect.Message {
+	mi := &file_protocol_ghactrl_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskInfos.ProtoReflect.Descriptor instead.
+func (*TaskInfos) Descriptor() ([]byte, []int) {
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TaskInfos) GetTasks() []*TaskInfo {
+	if x != nil {
+		return x.Tasks
+	}
+	return nil
+}
+
 // Http and HttpResp carry the body as RAW BYTES (binary on the wire already, so bytes are exact).
 type Http struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -634,7 +1073,7 @@ type Http struct {
 
 func (x *Http) Reset() {
 	*x = Http{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[7]
+	mi := &file_protocol_ghactrl_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -646,7 +1085,7 @@ func (x *Http) String() string {
 func (*Http) ProtoMessage() {}
 
 func (x *Http) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[7]
+	mi := &file_protocol_ghactrl_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -659,7 +1098,7 @@ func (x *Http) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Http.ProtoReflect.Descriptor instead.
 func (*Http) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{7}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Http) GetId() string {
@@ -709,7 +1148,7 @@ type HttpResp struct {
 
 func (x *HttpResp) Reset() {
 	*x = HttpResp{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[8]
+	mi := &file_protocol_ghactrl_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -721,7 +1160,7 @@ func (x *HttpResp) String() string {
 func (*HttpResp) ProtoMessage() {}
 
 func (x *HttpResp) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[8]
+	mi := &file_protocol_ghactrl_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -734,7 +1173,7 @@ func (x *HttpResp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HttpResp.ProtoReflect.Descriptor instead.
 func (*HttpResp) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{8}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *HttpResp) GetId() string {
@@ -774,7 +1213,7 @@ type Ping struct {
 
 func (x *Ping) Reset() {
 	*x = Ping{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[9]
+	mi := &file_protocol_ghactrl_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -786,7 +1225,7 @@ func (x *Ping) String() string {
 func (*Ping) ProtoMessage() {}
 
 func (x *Ping) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[9]
+	mi := &file_protocol_ghactrl_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -799,7 +1238,7 @@ func (x *Ping) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ping.ProtoReflect.Descriptor instead.
 func (*Ping) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{9}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *Ping) GetAt() int64 {
@@ -820,7 +1259,7 @@ type SetProxy struct {
 
 func (x *SetProxy) Reset() {
 	*x = SetProxy{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[10]
+	mi := &file_protocol_ghactrl_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -832,7 +1271,7 @@ func (x *SetProxy) String() string {
 func (*SetProxy) ProtoMessage() {}
 
 func (x *SetProxy) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[10]
+	mi := &file_protocol_ghactrl_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -845,7 +1284,7 @@ func (x *SetProxy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetProxy.ProtoReflect.Descriptor instead.
 func (*SetProxy) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{10}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *SetProxy) GetTarget() string {
@@ -865,7 +1304,7 @@ type ProxyAck struct {
 
 func (x *ProxyAck) Reset() {
 	*x = ProxyAck{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[11]
+	mi := &file_protocol_ghactrl_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -877,7 +1316,7 @@ func (x *ProxyAck) String() string {
 func (*ProxyAck) ProtoMessage() {}
 
 func (x *ProxyAck) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[11]
+	mi := &file_protocol_ghactrl_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -890,7 +1329,7 @@ func (x *ProxyAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProxyAck.ProtoReflect.Descriptor instead.
 func (*ProxyAck) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{11}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ProxyAck) GetTarget() string {
@@ -920,7 +1359,7 @@ type User struct {
 
 func (x *User) Reset() {
 	*x = User{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[12]
+	mi := &file_protocol_ghactrl_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -932,7 +1371,7 @@ func (x *User) String() string {
 func (*User) ProtoMessage() {}
 
 func (x *User) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[12]
+	mi := &file_protocol_ghactrl_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -945,7 +1384,7 @@ func (x *User) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use User.ProtoReflect.Descriptor instead.
 func (*User) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{12}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *User) GetName() string {
@@ -980,7 +1419,7 @@ type RegisterRequest struct {
 
 func (x *RegisterRequest) Reset() {
 	*x = RegisterRequest{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[13]
+	mi := &file_protocol_ghactrl_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -992,7 +1431,7 @@ func (x *RegisterRequest) String() string {
 func (*RegisterRequest) ProtoMessage() {}
 
 func (x *RegisterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[13]
+	mi := &file_protocol_ghactrl_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1005,7 +1444,7 @@ func (x *RegisterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterRequest.ProtoReflect.Descriptor instead.
 func (*RegisterRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{13}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *RegisterRequest) GetName() string {
@@ -1038,7 +1477,7 @@ type RegisterResponse struct {
 
 func (x *RegisterResponse) Reset() {
 	*x = RegisterResponse{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[14]
+	mi := &file_protocol_ghactrl_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1050,7 +1489,7 @@ func (x *RegisterResponse) String() string {
 func (*RegisterResponse) ProtoMessage() {}
 
 func (x *RegisterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[14]
+	mi := &file_protocol_ghactrl_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1063,7 +1502,7 @@ func (x *RegisterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegisterResponse.ProtoReflect.Descriptor instead.
 func (*RegisterResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{14}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RegisterResponse) GetUser() *User {
@@ -1085,7 +1524,7 @@ type SecretRequest struct {
 
 func (x *SecretRequest) Reset() {
 	*x = SecretRequest{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[15]
+	mi := &file_protocol_ghactrl_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1097,7 +1536,7 @@ func (x *SecretRequest) String() string {
 func (*SecretRequest) ProtoMessage() {}
 
 func (x *SecretRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[15]
+	mi := &file_protocol_ghactrl_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1110,7 +1549,7 @@ func (x *SecretRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecretRequest.ProtoReflect.Descriptor instead.
 func (*SecretRequest) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{15}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *SecretRequest) GetJobname() string {
@@ -1137,7 +1576,7 @@ type SecretResponse struct {
 
 func (x *SecretResponse) Reset() {
 	*x = SecretResponse{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[16]
+	mi := &file_protocol_ghactrl_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1149,7 +1588,7 @@ func (x *SecretResponse) String() string {
 func (*SecretResponse) ProtoMessage() {}
 
 func (x *SecretResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[16]
+	mi := &file_protocol_ghactrl_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1162,7 +1601,7 @@ func (x *SecretResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SecretResponse.ProtoReflect.Descriptor instead.
 func (*SecretResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{16}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *SecretResponse) GetSecret() string {
@@ -1188,7 +1627,7 @@ type InfoResponse struct {
 
 func (x *InfoResponse) Reset() {
 	*x = InfoResponse{}
-	mi := &file_protocol_ghactrl_proto_msgTypes[17]
+	mi := &file_protocol_ghactrl_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1200,7 +1639,7 @@ func (x *InfoResponse) String() string {
 func (*InfoResponse) ProtoMessage() {}
 
 func (x *InfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_protocol_ghactrl_proto_msgTypes[17]
+	mi := &file_protocol_ghactrl_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1213,7 +1652,7 @@ func (x *InfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InfoResponse.ProtoReflect.Descriptor instead.
 func (*InfoResponse) Descriptor() ([]byte, []int) {
-	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{17}
+	return file_protocol_ghactrl_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *InfoResponse) GetAddr() string {
@@ -1227,7 +1666,7 @@ var File_protocol_ghactrl_proto protoreflect.FileDescriptor
 
 const file_protocol_ghactrl_proto_rawDesc = "" +
 	"\n" +
-	"\x16protocol/ghactrl.proto\x12\aghactrl\"\xd8\x03\n" +
+	"\x16protocol/ghactrl.proto\x12\aghactrl\"\xfb\x05\n" +
 	"\x05Frame\x12/\n" +
 	"\battached\x18\x01 \x01(\v2\x11.ghactrl.AttachedH\x00R\battached\x12&\n" +
 	"\x05state\x18\x02 \x01(\v2\x0e.ghactrl.StateH\x00R\x05state\x12,\n" +
@@ -1240,7 +1679,13 @@ const file_protocol_ghactrl_proto_rawDesc = "" +
 	"\x04ping\x18\t \x01(\v2\r.ghactrl.PingH\x00R\x04ping\x12/\n" +
 	"\bsetproxy\x18\n" +
 	" \x01(\v2\x11.ghactrl.SetProxyH\x00R\bsetproxy\x12%\n" +
-	"\x03ack\x18\v \x01(\v2\x11.ghactrl.ProxyAckH\x00R\x03ackB\t\n" +
+	"\x03ack\x18\v \x01(\v2\x11.ghactrl.ProxyAckH\x00R\x03ack\x12,\n" +
+	"\ataskack\x18\f \x01(\v2\x10.ghactrl.TaskAckH\x00R\ataskack\x12,\n" +
+	"\ataskget\x18\r \x01(\v2\x10.ghactrl.TaskGetH\x00R\ataskget\x12/\n" +
+	"\btasklist\x18\x0e \x01(\v2\x11.ghactrl.TaskListH\x00R\btasklist\x12/\n" +
+	"\btaskkill\x18\x0f \x01(\v2\x11.ghactrl.TaskKillH\x00R\btaskkill\x12/\n" +
+	"\btaskinfo\x18\x10 \x01(\v2\x11.ghactrl.TaskInfoH\x00R\btaskinfo\x122\n" +
+	"\ttaskinfos\x18\x11 \x01(\v2\x12.ghactrl.TaskInfosH\x00R\ttaskinfosB\t\n" +
 	"\apayload\"`\n" +
 	"\bAttached\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x12\n" +
@@ -1265,7 +1710,29 @@ const file_protocol_ghactrl_proto_rawDesc = "" +
 	"\x03Out\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06stdout\x18\x02 \x01(\tR\x06stdout\x12\x12\n" +
-	"\x04exit\x18\x03 \x01(\x05R\x04exit\"\xc8\x01\n" +
+	"\x04exit\x18\x03 \x01(\x05R\x04exit\"+\n" +
+	"\aTaskAck\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
+	"\x03pid\x18\x02 \x01(\x03R\x03pid\"/\n" +
+	"\aTaskGet\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
+	"\x05since\x18\x02 \x01(\x03R\x05since\"\n" +
+	"\n" +
+	"\bTaskList\"\x1a\n" +
+	"\bTaskKill\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"\xe6\x01\n" +
+	"\bTaskInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04line\x18\x02 \x01(\tR\x04line\x12\x14\n" +
+	"\x05state\x18\x03 \x01(\tR\x05state\x12\x12\n" +
+	"\x04exit\x18\x04 \x01(\x05R\x04exit\x12\x16\n" +
+	"\x06output\x18\x05 \x01(\tR\x06output\x12!\n" +
+	"\foutput_bytes\x18\x06 \x01(\x03R\voutputBytes\x12\x1c\n" +
+	"\ttruncated\x18\a \x01(\bR\ttruncated\x12!\n" +
+	"\fstarted_unix\x18\b \x01(\x03R\vstartedUnix\x12\x10\n" +
+	"\x03pid\x18\t \x01(\x03R\x03pid\"4\n" +
+	"\tTaskInfos\x12'\n" +
+	"\x05tasks\x18\x01 \x03(\v2\x11.ghactrl.TaskInfoR\x05tasks\"\xc8\x01\n" +
 	"\x04Http\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06method\x18\x02 \x01(\tR\x06method\x12\x12\n" +
@@ -1321,7 +1788,7 @@ func file_protocol_ghactrl_proto_rawDescGZIP() []byte {
 	return file_protocol_ghactrl_proto_rawDescData
 }
 
-var file_protocol_ghactrl_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_protocol_ghactrl_proto_msgTypes = make([]protoimpl.MessageInfo, 26)
 var file_protocol_ghactrl_proto_goTypes = []any{
 	(*Frame)(nil),            // 0: ghactrl.Frame
 	(*Attached)(nil),         // 1: ghactrl.Attached
@@ -1330,19 +1797,25 @@ var file_protocol_ghactrl_proto_goTypes = []any{
 	(*Ready)(nil),            // 4: ghactrl.Ready
 	(*Cmd)(nil),              // 5: ghactrl.Cmd
 	(*Out)(nil),              // 6: ghactrl.Out
-	(*Http)(nil),             // 7: ghactrl.Http
-	(*HttpResp)(nil),         // 8: ghactrl.HttpResp
-	(*Ping)(nil),             // 9: ghactrl.Ping
-	(*SetProxy)(nil),         // 10: ghactrl.SetProxy
-	(*ProxyAck)(nil),         // 11: ghactrl.ProxyAck
-	(*User)(nil),             // 12: ghactrl.User
-	(*RegisterRequest)(nil),  // 13: ghactrl.RegisterRequest
-	(*RegisterResponse)(nil), // 14: ghactrl.RegisterResponse
-	(*SecretRequest)(nil),    // 15: ghactrl.SecretRequest
-	(*SecretResponse)(nil),   // 16: ghactrl.SecretResponse
-	(*InfoResponse)(nil),     // 17: ghactrl.InfoResponse
-	nil,                      // 18: ghactrl.Http.HeadersEntry
-	nil,                      // 19: ghactrl.HttpResp.HeadersEntry
+	(*TaskAck)(nil),          // 7: ghactrl.TaskAck
+	(*TaskGet)(nil),          // 8: ghactrl.TaskGet
+	(*TaskList)(nil),         // 9: ghactrl.TaskList
+	(*TaskKill)(nil),         // 10: ghactrl.TaskKill
+	(*TaskInfo)(nil),         // 11: ghactrl.TaskInfo
+	(*TaskInfos)(nil),        // 12: ghactrl.TaskInfos
+	(*Http)(nil),             // 13: ghactrl.Http
+	(*HttpResp)(nil),         // 14: ghactrl.HttpResp
+	(*Ping)(nil),             // 15: ghactrl.Ping
+	(*SetProxy)(nil),         // 16: ghactrl.SetProxy
+	(*ProxyAck)(nil),         // 17: ghactrl.ProxyAck
+	(*User)(nil),             // 18: ghactrl.User
+	(*RegisterRequest)(nil),  // 19: ghactrl.RegisterRequest
+	(*RegisterResponse)(nil), // 20: ghactrl.RegisterResponse
+	(*SecretRequest)(nil),    // 21: ghactrl.SecretRequest
+	(*SecretResponse)(nil),   // 22: ghactrl.SecretResponse
+	(*InfoResponse)(nil),     // 23: ghactrl.InfoResponse
+	nil,                      // 24: ghactrl.Http.HeadersEntry
+	nil,                      // 25: ghactrl.HttpResp.HeadersEntry
 }
 var file_protocol_ghactrl_proto_depIdxs = []int32{
 	1,  // 0: ghactrl.Frame.attached:type_name -> ghactrl.Attached
@@ -1351,19 +1824,26 @@ var file_protocol_ghactrl_proto_depIdxs = []int32{
 	4,  // 3: ghactrl.Frame.ready:type_name -> ghactrl.Ready
 	5,  // 4: ghactrl.Frame.cmd:type_name -> ghactrl.Cmd
 	6,  // 5: ghactrl.Frame.out:type_name -> ghactrl.Out
-	7,  // 6: ghactrl.Frame.http:type_name -> ghactrl.Http
-	8,  // 7: ghactrl.Frame.httpresp:type_name -> ghactrl.HttpResp
-	9,  // 8: ghactrl.Frame.ping:type_name -> ghactrl.Ping
-	10, // 9: ghactrl.Frame.setproxy:type_name -> ghactrl.SetProxy
-	11, // 10: ghactrl.Frame.ack:type_name -> ghactrl.ProxyAck
-	18, // 11: ghactrl.Http.headers:type_name -> ghactrl.Http.HeadersEntry
-	19, // 12: ghactrl.HttpResp.headers:type_name -> ghactrl.HttpResp.HeadersEntry
-	12, // 13: ghactrl.RegisterResponse.user:type_name -> ghactrl.User
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	13, // 6: ghactrl.Frame.http:type_name -> ghactrl.Http
+	14, // 7: ghactrl.Frame.httpresp:type_name -> ghactrl.HttpResp
+	15, // 8: ghactrl.Frame.ping:type_name -> ghactrl.Ping
+	16, // 9: ghactrl.Frame.setproxy:type_name -> ghactrl.SetProxy
+	17, // 10: ghactrl.Frame.ack:type_name -> ghactrl.ProxyAck
+	7,  // 11: ghactrl.Frame.taskack:type_name -> ghactrl.TaskAck
+	8,  // 12: ghactrl.Frame.taskget:type_name -> ghactrl.TaskGet
+	9,  // 13: ghactrl.Frame.tasklist:type_name -> ghactrl.TaskList
+	10, // 14: ghactrl.Frame.taskkill:type_name -> ghactrl.TaskKill
+	11, // 15: ghactrl.Frame.taskinfo:type_name -> ghactrl.TaskInfo
+	12, // 16: ghactrl.Frame.taskinfos:type_name -> ghactrl.TaskInfos
+	11, // 17: ghactrl.TaskInfos.tasks:type_name -> ghactrl.TaskInfo
+	24, // 18: ghactrl.Http.headers:type_name -> ghactrl.Http.HeadersEntry
+	25, // 19: ghactrl.HttpResp.headers:type_name -> ghactrl.HttpResp.HeadersEntry
+	18, // 20: ghactrl.RegisterResponse.user:type_name -> ghactrl.User
+	21, // [21:21] is the sub-list for method output_type
+	21, // [21:21] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_protocol_ghactrl_proto_init() }
@@ -1383,6 +1863,12 @@ func file_protocol_ghactrl_proto_init() {
 		(*Frame_Ping)(nil),
 		(*Frame_Setproxy)(nil),
 		(*Frame_Ack)(nil),
+		(*Frame_Taskack)(nil),
+		(*Frame_Taskget)(nil),
+		(*Frame_Tasklist)(nil),
+		(*Frame_Taskkill)(nil),
+		(*Frame_Taskinfo)(nil),
+		(*Frame_Taskinfos)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1390,7 +1876,7 @@ func file_protocol_ghactrl_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_protocol_ghactrl_proto_rawDesc), len(file_protocol_ghactrl_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   26,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

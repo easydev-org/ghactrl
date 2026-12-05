@@ -29,6 +29,14 @@ message Frame {
     Ping     ping     = 9;  // liveness (in addition to the WS-level ping/pong)
     SetProxy setproxy = 10; // operator -> runner: (re)point the forwarded target at runtime
     ProxyAck ack      = 11; // runner -> operator: the new target is in effect
+
+    // --- async tasks: a Cmd starts a TASK, identified by its id; the result is looked up by that id ---
+    TaskAck   taskack   = 12; // runner -> operator: the task started (id, pid); do not wait for it
+    TaskGet   taskget   = 13; // operator -> runner: report one task
+    TaskList  tasklist  = 14; // operator -> runner: report every task
+    TaskKill  taskkill  = 15; // operator -> runner: stop one task (and its process group)
+    TaskInfo  taskinfo  = 16; // runner -> operator: one task's state and output
+    TaskInfos taskinfos = 17; // runner -> operator: the reply to TaskList
   }
 }
 
@@ -57,7 +65,7 @@ message Ready {
 }
 
 message Cmd {
-  string id   = 1; // opaque; echoed in Out
+  string id   = 1; // the task id: the caller chooses it, and every task frame references it
   string line = 2; // the shell line
   string cwd  = 3; // optional working directory
 }
@@ -67,6 +75,38 @@ message Out {
   string stdout = 2;
   int32  exit   = 3;
 }
+
+// ---------------------------------------------------------------------------------------------
+// ASYNC TASKS. A Cmd starts a task and is acknowledged at once with TaskAck (not with its output).
+// The task runs on its own, writing output to a file; the operator reads that output by id with
+// TaskGet (or lists all with TaskList). A task lives on the agent for the life of the process, so
+// its result survives a reconnect. TaskInfo.State is "running", "done" or "killed".
+// ---------------------------------------------------------------------------------------------
+message TaskAck {
+  string id  = 1;
+  int64  pid = 2; // the shell's pid (0 if it never started)
+}
+
+message TaskGet {
+  string id    = 1;
+  int64  since = 2; // return output only from this byte offset (for cheap tailing); 0 = from the start
+}
+message TaskList {}
+message TaskKill { string id = 1; }
+
+message TaskInfo {
+  string id      = 1;
+  string line    = 2;
+  string state   = 3; // "running" | "done" | "killed"
+  int32  exit    = 4; // valid when state != "running"
+  string output  = 5; // everything captured so far (truncated if very large; see OutputBytes)
+  int64  output_bytes = 6; // the true byte length of the captured output
+  bool   truncated    = 7;
+  int64  started_unix = 8;
+  int64  pid     = 9;
+}
+
+message TaskInfos { repeated TaskInfo tasks = 1; }
 
 // Http and HttpResp carry the body as RAW BYTES (binary on the wire already, so bytes are exact).
 message Http {

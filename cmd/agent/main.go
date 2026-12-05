@@ -84,6 +84,8 @@ func run(base, job, secret, inst string, getTgt func() string, setTgt func(strin
 		writeMu.Unlock()
 	}
 
+	tasks := newTaskTable()
+
 	for {
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
@@ -110,14 +112,40 @@ func run(base, job, secret, inst string, getTgt func() string, setTgt func(strin
 			log.Printf("proxy target set to %q", nt)
 			send(&pb.Frame{Payload: &pb.Frame_Ack{Ack: &pb.ProxyAck{Target: nt}}})
 		case f.GetCmd() != nil:
+			// Native async: start the task and ACK with its id/pid at once. The command runs on its own
+			// and writes to a file; the result is fetched later with TaskGet/TaskList, keyed by this id.
 			c := f.GetCmd()
-			// Run each command in its own goroutine so a long (or backgrounded) command never blocks the
-			// read loop: a second operator line is handled immediately, and its Out comes back keyed by the
-			// command's Id. send() is serialized, so concurrent replies are safe.
-			go func(c *pb.Cmd) {
-				out, code := runLine(c.Line, c.Cwd)
-				send(&pb.Frame{Payload: &pb.Frame_Out{Out: &pb.Out{Id: c.Id, Stdout: out, Exit: int32(code)}}})
-			}(c)
+			t, err := tasks.start(c.Id, c.Line, c.Cwd)
+			if err != nil {
+				send(&pb.Frame{Payload: &pb.Frame_Taskack{Taskack: &pb.TaskAck{Id: c.Id}}})
+				log.Printf("task %s failed to start: %v", c.Id, err)
+				continue
+			}
+			log.Printf("task %s started pid=%d", c.Id, t.pid)
+			send(&pb.Frame{Payload: &pb.Frame_Taskack{Taskack: &pb.TaskAck{Id: c.Id, Pid: int64(t.pid)}}})
+		case f.GetTaskget() != nil:
+			g := f.GetTaskget()
+			if t := tasks.get(g.Id); t != nil {
+				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: t.info(g.Since).toProto()}})
+			} else {
+				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: (&taskInfo{id: g.Id, state: "unknown"}).toProto()}})
+			}
+		case f.GetTasklist() != nil:
+			infos := &pb.TaskInfos{}
+			for _, t := range tasks.all() {
+				ti := t.info(0).toProto()
+				ti.Output = "" // a listing carries metadata only; fetch output with TaskGet
+				infos.Tasks = append(infos.Tasks, ti)
+			}
+			send(&pb.Frame{Payload: &pb.Frame_Taskinfos{Taskinfos: infos}})
+		case f.GetTaskkill() != nil:
+			id := f.GetTaskkill().Id
+			if t := tasks.get(id); t != nil {
+				t.kill()
+				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: t.info(0).toProto()}})
+			} else {
+				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: (&taskInfo{id: id, state: "unknown"}).toProto()}})
+			}
 		case f.GetHttp() != nil:
 			h := f.GetHttp()
 			status, hdrs, body := forwardTo(getTgt(), h)
@@ -126,6 +154,14 @@ func run(base, job, secret, inst string, getTgt func() string, setTgt func(strin
 		case f.GetPing() != nil:
 			send(&pb.Frame{Payload: &pb.Frame_Ping{Ping: &pb.Ping{At: time.Now().Unix()}}})
 		}
+	}
+}
+
+// toProto converts the internal snapshot into the wire type.
+func (ti *taskInfo) toProto() *pb.TaskInfo {
+	return &pb.TaskInfo{
+		Id: ti.id, Line: ti.line, State: ti.state, Exit: int32(ti.exit), Output: ti.output,
+		OutputBytes: ti.outputBytes, Truncated: ti.truncated, StartedUnix: ti.started, Pid: int64(ti.pid),
 	}
 }
 
@@ -181,6 +217,8 @@ func runQuiet(name string, args ...string) {
 	c.Run()
 }
 
+// runLine runs a line SYNCHRONOUSLY and returns its output. The agent itself no longer uses it (it
+// starts a task instead), but it stays as the simple primitive the tests drive.
 func runLine(line, cwd string) (string, int) {
 	argv := shellCommand(line)
 	cmd := exec.Command(argv[0], argv[1:]...)
