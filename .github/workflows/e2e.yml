@@ -67,12 +67,7 @@ jobs:
           echo "  jobname uniqueness OK (409)"
 
           echo "=== start a local service to publish + the agent bound to it"
-          python3 -c 'import http.server as h,socketserver as s
-class H(h.BaseHTTPRequestHandler):
- def do_GET(self):
-  b=b"hello from the local service\n"; self.send_response(200); self.send_header("content-length",str(len(b))); self.end_headers(); self.wfile.write(b)
- def log_message(self,*a): pass
-s.TCPServer(("127.0.0.1",18099),H).serve_forever()' >"$W/svc.log" 2>&1 &
+          python3 e2e/svc.py >"$W/svc.log" 2>&1 &
           SVC=$!
           sleep 1
           "$B/ghactrl-agent-linux-amd64" -server "ws://127.0.0.1:${PORT}/ws" -job "$JOB" -secret "$SECRET" \

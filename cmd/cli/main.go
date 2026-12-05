@@ -85,10 +85,14 @@ func httpBase(server string) string {
 	return s
 }
 func wsPath(server string) string {
-	if strings.Contains(server, "/ws") {
-		return server
+	// accept http(s):// or ws(s):// ; return a ws(s):// URL ending in /ws
+	s := server
+	s = strings.Replace(s, "https://", "wss://", 1)
+	s = strings.Replace(s, "http://", "ws://", 1)
+	if !strings.Contains(s, "/ws") {
+		s = strings.TrimRight(s, "/") + "/ws"
 	}
-	return strings.TrimRight(server, "/") + "/ws"
+	return s
 }
 
 func doJSON(method, url, key string, in, out any) error {
