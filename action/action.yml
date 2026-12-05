@@ -22,7 +22,7 @@ branding:
 #         server:  { description: "wss://<relay>/ws", required: true }
 #   ...
 #   - uses: easydev-org/ghactrl/action@main
-#     with: { release: v0.1.0 }
+#     with: { release: v0.2.0 }
 #
 # The action reads those three from the DISPATCH INPUTS (not from `with:`), so a push/schedule can never
 # start a console and the secret cannot be hardcoded in the workflow file. It refuses any non-dispatch
@@ -38,9 +38,9 @@ branding:
 inputs:
   release:
     description: >-
-      The ghactrl release tag to download the agent from (e.g. v0.1.0), or a full base URL ending in /.
+      The ghactrl release tag to download the agent from (e.g. v0.2.0), or a full base URL ending in /.
     required: false
-    default: 'v0.1.0'
+    default: 'v0.2.0'
   repo:
     description: "the repository that publishes the agent binaries"
     required: false
