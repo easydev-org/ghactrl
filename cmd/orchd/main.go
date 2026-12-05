@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/easydev-org/ghactrl/internal/orch"
@@ -37,22 +38,28 @@ func main() {
 		childMax   = flag.Int("child-max-runtime", 300, "child self-exit seconds")
 		collectDir = flag.String("collect-dir", "artifacts", "where collected files go")
 		ctrlAddr   = flag.String("control", "127.0.0.1:0", "control API listen address")
-		mode       = flag.String("mode", "quick", "where the relay lives: quick (embedded + cloudflared tunnel), external (a shared ghactrl-server), embedded (embedded + fixed -public)")
-		public     = flag.String("public", "", "fixed wss://.../ws children dial (external: the server's; embedded: your fronted address)")
-		opKey      = flag.String("opkey", "", "operator key (external: the shared server's key; else random)")
-		relayAddr  = flag.String("relay", "", "embedded relay listen addr (embedded mode: a fixed port a proxy fronts)")
-		relayBase  = flag.String("relay-base", "", "for -mode external: the shared server's http base, e.g. https://relay.example.com")
+		// ONE switch for where the relay lives: leave it empty (or "quick") for a self-contained quick
+		// tunnel, or give a relay URL (wss://host/ws) to use an existing shared relay server. The mode,
+		// the http base and the public address are all derived from this one value.
+		relayFlag = flag.String("relay", "", "relay to use: empty/\"quick\" = embedded + cloudflared tunnel; or an existing relay URL like wss://relay.example.com/ws")
+		opKey     = flag.String("opkey", "", "operator key (needed when -relay points at a shared server; ignored in quick mode)")
+		// advanced overrides (rarely needed)
+		mode      = flag.String("mode", "", "override the derived mode: quick | external | embedded (advanced)")
+		public    = flag.String("public", "", "override the advertised wss://.../ws (advanced)")
+		relayAddr = flag.String("relay-listen", "", "embedded relay listen addr (advanced, embedded mode)")
 	)
 	flag.Parse()
 	if *repo == "" || *token == "" {
 		log.Fatal("orchd needs -repo and -token (or GITHUB_REPOSITORY / GITHUB_TOKEN)")
 	}
 
+	m, pub, base := resolveRelay(*relayFlag, *mode, *public)
 	srv, err := orch.Start(context.Background(), orch.Config{
 		Repo: *repo, Workflow: *workflow, Ref: *ref, Token: *token, User: *user,
 		Cloudflared: *cfd, ChildMaxRuntime: *childMax, CollectDir: *collectDir,
-		Mode: *mode, PublicAddr: *public, OpKey: *opKey, RelayAddr: *relayAddr, RelayBase: *relayBase,
+		Mode: m, PublicAddr: pub, OpKey: *opKey, RelayAddr: *relayAddr, RelayBase: base,
 	})
+	log.Printf("orchd: relay=%q -> mode=%s public=%q", *relayFlag, m, pub)
 	if err != nil {
 		log.Fatalf("start: %v", err)
 	}
@@ -144,6 +151,42 @@ func main() {
 }
 
 // (kept in a separate file for the tiny net/http plumbing)
+// resolveRelay turns the single -relay switch into (mode, public wss, http base):
+//
+//	""/"quick"        -> quick (embedded relay + cloudflared tunnel)
+//	"wss://host/ws"   -> external (that shared relay); base derived as https://host
+//	"ws://host:port/ws" -> external; base derived as http://host:port
+//
+// The advanced -mode/-public flags override, and a wss URL given to -public forces external too.
+func resolveRelay(relay, modeOverride, publicOverride string) (mode, public, base string) {
+	if modeOverride != "" {
+		return modeOverride, publicOverride, httpBaseOf(publicOverride)
+	}
+	r := strings.TrimSpace(relay)
+	if publicOverride != "" && r == "" {
+		return "external", publicOverride, httpBaseOf(publicOverride)
+	}
+	if r == "" || strings.EqualFold(r, "quick") {
+		return "quick", "", ""
+	}
+	if strings.HasPrefix(r, "ws://") || strings.HasPrefix(r, "wss://") {
+		return "external", r, httpBaseOf(r)
+	}
+	// a bare host -> assume https + /ws
+	return "external", "wss://" + strings.TrimSuffix(r, "/") + "/ws", "https://" + strings.TrimSuffix(r, "/")
+}
+
+// httpBaseOf maps wss://host/ws -> https://host and ws://host/ws -> http://host.
+func httpBaseOf(wsURL string) string {
+	if wsURL == "" {
+		return ""
+	}
+	b := strings.TrimSuffix(wsURL, "/ws")
+	b = strings.Replace(b, "wss://", "https://", 1)
+	b = strings.Replace(b, "ws://", "http://", 1)
+	return b
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
