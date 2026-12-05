@@ -1,0 +1,54 @@
+name: e2e-all-runners
+
+# RUN THE FULL LOCAL LOOP ON EVERY GITHUB-HOSTED RUNNER FAMILY. Each job builds the three binaries for
+# its own OS/arch, then runs the Go driver (no bash/make in the test path, so it works natively on
+# Windows and macOS too): server + agent + cli on 127.0.0.1, register -> secret -> agent identity ->
+# operator command -> proxy -> setproxy clear/set. This proves ghactrl-agent runs on the platform.
+#
+# It does NOT do a real GitHub dispatch (that needs a workflow input round-trip); it exercises every
+# thing the agent does once launched, on whatever runner.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04,  arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+          - { os: windows-2022,  arch: amd64 }
+          - { os: windows-11-arm, arch: arm64 }
+          - { os: macos-14,      arch: arm64 }
+          - { os: macos-13,      arch: amd64 }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.os }} (${{ matrix.arch }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+
+      - name: build the three binaries for this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          mkdir -p bin
+          for b in server agent cli; do
+            CGO_ENABLED=0 go build -o "bin/ghactrl-$b$ext" "./cmd/$b"
+          done
+          ls -l bin
+
+      - name: run the cross-platform e2e driver
+        shell: bash
+        env:
+          GHACTRL_BIN: ${{ github.workspace }}/bin
+        run: |
+          set -euo pipefail
+          ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          go build -o "bin/drive$ext" ./e2e/drive
+          "bin/drive$ext"
