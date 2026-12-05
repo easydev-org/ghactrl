@@ -19,12 +19,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04,     arch: amd64 }
-          - { os: ubuntu-24.04-arm, arch: arm64 }
+          - { os: ubuntu-latest,    arch: amd64 }
+          - { os: ubuntu-26.04-arm, arch: arm64 }
           - { os: windows-latest,   arch: amd64 }
           - { os: windows-11-arm,   arch: arm64 }
           - { os: macos-latest,     arch: arm64 }
-          - { os: macos-15-intel,   arch: amd64 }
+          - { os: macos-26-intel,   arch: amd64 }
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }} (${{ matrix.arch }})
     steps:
