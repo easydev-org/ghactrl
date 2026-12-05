@@ -44,6 +44,13 @@ type targetSpec struct {
 	Label string // e.g. "ubuntu-latest"; also the child's `os` dispatch input
 }
 
+// jobSpec is what to run on a child: either a shell line, or a whole script in a language.
+type jobSpec struct {
+	shell  string
+	script string
+	lang   string
+}
+
 // child is one dispatched runner. It is driven independently: ready becomes true when its agent shows
 // up in /agents; if it never does, it simply ends with an error and the others are unaffected.
 type child struct {
@@ -58,17 +65,19 @@ type child struct {
 
 func main() {
 	var (
-		repo      = flag.String("repo", os.Getenv("GITHUB_REPOSITORY"), "org/repo to dispatch (default GITHUB_REPOSITORY)")
-		workflow  = flag.String("workflow", "console-one.yml", "workflow file with the console action")
-		ref       = flag.String("ref", "main", "git ref to run")
-		token     = flag.String("token", os.Getenv("GITHUB_TOKEN"), "token with actions:write (default GITHUB_TOKEN)")
-		user      = flag.String("user", "agent-A", "registered display name for the children")
-		command   = flag.String("command", "uname -a; echo hello from $GHACTRL_CHILD", "shell command to run on each child")
-		opKey     = flag.String("opkey", "", "relay operator key (default: random, generated here)")
-		cfd       = flag.String("cloudflared", "cloudflared", "path to the cloudflared binary")
-		settle    = flag.Duration("settle", 3*time.Minute, "how long to keep accepting children before finishing")
-		readyWait = flag.Duration("ready-wait", 4*time.Minute, "max time to wait for any one child to appear")
-		report    = flag.String("report", "orch-report.json", "where to write the JSON report")
+		repo       = flag.String("repo", os.Getenv("GITHUB_REPOSITORY"), "org/repo to dispatch (default GITHUB_REPOSITORY)")
+		workflow   = flag.String("workflow", "console-one.yml", "workflow file with the console action")
+		ref        = flag.String("ref", "main", "git ref to run")
+		token      = flag.String("token", os.Getenv("GITHUB_TOKEN"), "token with actions:write (default GITHUB_TOKEN)")
+		user       = flag.String("user", "agent-A", "registered display name for the children")
+		command    = flag.String("command", "uname -a; echo hello from $GHACTRL_CHILD", "shell command to run on each child (ignored if -script-file is set)")
+		scriptFile = flag.String("script-file", "", "a SCRIPT to run on each child (its contents are sent; the child needs no checkout of the caller repo)")
+		scriptLang = flag.String("script-lang", "python3", "interpreter for -script-file (python3, node, bash, ...)")
+		opKey      = flag.String("opkey", "", "relay operator key (default: random, generated here)")
+		cfd        = flag.String("cloudflared", "cloudflared", "path to the cloudflared binary")
+		settle     = flag.Duration("settle", 3*time.Minute, "how long to keep accepting children before finishing")
+		readyWait  = flag.Duration("ready-wait", 4*time.Minute, "max time to wait for any one child to appear")
+		report     = flag.String("report", "orch-report.json", "where to write the JSON report")
 	)
 	var targets stringSlice
 	flag.Var(&targets, "target", "a child runner label (repeatable), e.g. -target ubuntu-latest -target windows-latest")
@@ -132,12 +141,21 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), *settle+*readyWait)
 	defer cancel()
 
+	spec := jobSpec{shell: *command}
+	if *scriptFile != "" {
+		b, err := os.ReadFile(*scriptFile)
+		if err != nil {
+			log.Fatalf("read script: %v", err)
+		}
+		spec = jobSpec{script: string(b), lang: *scriptLang}
+	}
+
 	var wg sync.WaitGroup
 	for _, c := range children {
 		wg.Add(1)
 		go func(c *child) {
 			defer wg.Done()
-			driveChild(ctx, orch, c.name, c.target, *command, *readyWait, c)
+			driveChild(ctx, orch, c.name, c.target, spec, *readyWait, c)
 		}(c)
 	}
 	wg.Wait()
@@ -168,7 +186,7 @@ func main() {
 
 // driveChild waits (up to readyWait) for ONE child's agent to appear in /agents, then runs the command
 // on it and keeps the result. It is fully independent of the other children.
-func driveChild(ctx context.Context, orch *orchClient, name, target, command string, readyWait time.Duration, c *child) {
+func driveChild(ctx context.Context, orch *orchClient, name, target string, spec jobSpec, readyWait time.Duration, c *child) {
 	c.started = time.Now()
 	deadline := time.Now().Add(readyWait)
 	for time.Now().Before(deadline) {
@@ -207,7 +225,12 @@ func driveChild(ctx context.Context, orch *orchClient, name, target, command str
 	}
 	runCtx, rc := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer rc()
-	id, err := cl.Start(runCtx, command)
+	var id string
+	if spec.script != "" {
+		id, err = cl.RunScript(runCtx, spec.lang, spec.script)
+	} else {
+		id, err = cl.Start(runCtx, spec.shell)
+	}
 	if err != nil {
 		c.err = err
 		return

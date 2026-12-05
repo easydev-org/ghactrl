@@ -1,0 +1,27 @@
+name: ci
+
+# ALL a business repo needs. There is no runner setup, no matrix, no relay, no secret/tunnel logic here:
+# the one ghactrl "run" action forwards ci.py (and the target OSes) to the dedicated runners repo, which
+# starts the real runners on each OS and drives them. This job just waits for the result.
+#
+# Runs on a tiny runner (it only dispatches and waits), so it costs almost nothing even though the real
+# work happens on several full-size runners owned by the runners repo.
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest        # the COORDINATOR only: it dispatches and waits
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: easydev-org/ghactrl/action/run@main
+        with:
+          runners_repo: myorg/runners                  # the repo that owns all the runner logic
+          script: examples/business-repo/ci.py         # this repo's script; its contents are sent
+          lang: python3
+          targets: ubuntu-latest,macos-latest,windows-latest
+          token: ${{ secrets.RUNNERS_DISPATCH_TOKEN }} # may dispatch workflows in runners_repo

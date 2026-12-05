@@ -76,7 +76,7 @@ func TestOrchDrivesEachChildIndependently(t *testing.T) {
 		go func() {
 			orch := &orchClient{base: base, key: opKey}
 			c := &child{name: name}
-			driveChild(context.Background(), orch, name, "test", "echo hi from "+name, 8*time.Second, c)
+			driveChild(context.Background(), orch, name, "test", jobSpec{shell: "echo hi from " + name}, 8*time.Second, c)
 			results[name] = &res{ready: c.ready, exit: c.exit, err: c.err}
 			done <- struct{}{}
 		}()
