@@ -15,7 +15,7 @@ name: console
 on:
   workflow_dispatch:
     inputs:
-      os:               { required: true,  type: string, default: ubuntu-latest }  # one runner, not a matrix
+      os:               { required: false, type: string, default: ubuntu-latest }  # one runner, not a matrix
       jobname:          { required: true,  type: string }
       secret:           { required: true,  type: string }
       server:           { required: true,  type: string }
@@ -57,7 +57,11 @@ a console.
 ghactrl-cli dispatch --target console --job myjob --user agent-A --input os=windows-latest
 ghactrl-cli operator --job myjob --exec "systeminfo"
 ghactrl-cli operator --job myjob --setproxy http://localhost:8080
+
+# the runner agent is an agentkit server, so a whole script (or env) works too:
+ghactrl-cli run --job myjob --lang python3 --file ./check.py --env CI=1 --wait
 ```
 
 The operator (with the server's key) drives the agent regardless of the runner's OS - Windows, macOS and
-Linux agents all connect to the same server.
+Linux agents all connect to the same server. The control channel is agentkit end-to-end; the relay only
+pumps bytes, so scripts, files, env and interfaces need no relay change.

@@ -10,6 +10,21 @@ Three binaries:
 | `ghactrl-agent` | inside a job (the runner-side action downloads it) |
 | `ghactrl-cli` | your machine |
 
+## How it is put together
+
+Two channels, on purpose:
+
+- **Control** — the runner agent **is** an [agentkit](https://github.com/easydev-org/agentkit) server, and
+  the relay is a **dumb byte pump** on this path: it forwards each WebSocket message verbatim and never
+  parses it. The CLI is an agentkit client and talks to the agent **end-to-end**, so every agentkit
+  capability (jobs, files, scripts, env, interfaces) works with no relay change.
+- **Proxy** — the relay terminates public HTTP for `<jobname>.<domain>`, so it owns that path: a public
+  request travels down a separate `role=proxy` WebSocket as an `Http` frame and is answered with
+  `HttpResp` by a service inside the job.
+
+Identity is a plain REST lookup: the agent adopts the dispatch's registered `git user.name/email` by
+fetching `/ident` at start.
+
 ---
 
 ## Setup
@@ -74,7 +89,7 @@ jobs:
         with:
           release: v0.0.8
           proxy-target: ${{ inputs.proxy-target }}
-      - run: sleep 3600        # keep the job open while you work; otherwise it ends and the agent stops
+          max-seconds: "3300"    # the step IS the console; it runs in the foreground until this cap
 ```
 
 ---
@@ -154,11 +169,11 @@ So a long command, or a `nohup … &` background job, never blocks you and never
 # start a task and get its id immediately (prints the id on stdout)
 id=$(ghactrl-cli run --job myjob --line "make -j8 2>&1")
 
-# list every task on the job
+# list every job on the job (id, state, exit, pid, command)
 ghactrl-cli task ls --job myjob
-#   t3f9k2   running  exit=0    pid=12345  make -j8 2>&1
+#   j1           exited   exit=0    pid=12345  make -j8 2>&1
 
-# read a task's output by id (streams as it grows; prints from the start)
+# read a job's output by id (streams as it grows; prints from the start)
 ghactrl-cli task logs --job myjob --id "$id"
 
 # one-shot state + all output so far (works while running)
@@ -175,8 +190,17 @@ ghactrl-cli run --job myjob --lang python3 --file ./check.py --wait
 ghactrl-cli run --job myjob --lang bash --line 'set -e; echo hi' --env TOKEN=abc --wait
 ```
 
-`operator --exec` is just sugar for `run --wait`, and interactive `operator` starts one task per line
+`operator --exec` is just sugar for `run --wait`, and interactive `operator` starts one job per line
 and prints each result as it finishes — several can run at once.
+
+Because the control channel is agentkit end-to-end, the agent also exposes agentkit's own operations:
+
+- **Scripts** — `run --lang python3|node|bash|sh|pwsh|powershell|... --file F` (or `--line`) sends a
+  whole program; the agent writes it with the right extension and runs it with that interpreter.
+- **Environment** — `--env K=V` (repeatable) is *added* to the agent's environment (PATH kept).
+- **Files** — small read/write/stat/list/delete/move/copy, and streamed upload/download for large files
+  (chunked, with a `sha256` the agent computes on the way in). See the agentkit client API.
+- **Interfaces** — `net_ifaces` returns every interface and address in one shape on every OS.
 
 ### 6. Publish a service running inside the job (optional)
 
@@ -201,6 +225,11 @@ Only the agent is platform-specific; its sole difference is the shell it runs an
 (`action.yml` maps `RUNNER_OS=macOS` to the `darwin` asset name, and runs the agent in the foreground so
 no `setsid` is needed.)
 
+On a real `ubuntu-latest` runner, the full flow was driven from a local CLI: a shell command, a Python
+**script** with `--env`, an async job (id returned at once, output tailed by offset), `task ls`, unique
+job ids across separate CLI invocations, and `--setproxy` making a service inside the job answer at
+`https://<jobname>.<visitor-domain>` (HTTP 200).
+
 ---
 
 ## Adding a console to a repository
@@ -224,8 +253,9 @@ register [--name N --email E --avatar U]
 install-workflow [--dir REPO] [--name console.yml] [--force]
 dispatch --job J [--user U] [--target T | --repo R --workflow W] [--os LABEL] [--server S] [--token T] [--input K=V ...]
 operator --job J [--exec L] [--setproxy TARGET] [--server S]
-run --job J --line L [--cwd D] [--wait] [--server S]     start a task; print its id (async)
-task ls|get|kill|logs --job J [--id ID] [--server S]     inspect/stop a task by id
+run --job J --line L [--lang LANG --file F | --line L] [--env K=V ...] [--cwd D] [--wait] [--server S]
+                                                          start a job; print its id (async)
+task ls|get|kill|logs --job J [--id ID] [--server S]      inspect/stop a job by id
 ```
 
 Every flag overrides the config file for that one run.
@@ -240,10 +270,12 @@ Every flag overrides the config file for that one run.
   public subdomain for the proxy.
 - A dispatch prints the jobname, secret, address and expiry before it calls GitHub, so a failed dispatch
   does not lose the secret.
-- **Every command is an async task.** Starting a line returns a task id at once; the command runs in its
+- **Every command is an async job.** Starting a line returns a job id at once; the command runs in its
   own process group and writes output to a file, so you read it by id (`task logs/get`) and can kill it
   (`task kill`, which takes the whole process tree) — while it runs or after. Long commands and
   `nohup … &` background jobs never block the agent or another command: `nohup python3 job.py >log 2>&1 &
   echo started` returns `started` immediately (output goes to a file, not a pipe, so a background
-  grandchild holding the write end cannot stall it). Tasks live for the life of the agent process, so
-  their results survive a reconnect.
+  grandchild holding the write end cannot stall it). Job ids are unique across the agent's whole life,
+  so two CLI invocations never collide, and a job survives a reconnect.
+- **The server is in-memory.** Secrets, jobs and the jobname registry live in the relay process; a relay
+  restart drops in-flight consoles (dispatch again with a new jobname).
