@@ -1,0 +1,28 @@
+name: verify-console
+
+# A ONE-OFF verification workflow that lives IN THIS REPO (never in a product repo). Dispatch it via
+# ghactrl-cli; the agent connects, adopts the identity, and stays in the job for a while so an operator
+# can drive it and exercise the proxy. It holds the job open with a sleep so the agent is not killed
+# when the action step returns.
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobname: { required: true, type: string }
+      secret:  { required: true, type: string }
+      server:  { required: true, type: string }
+      proxy-target: { required: false, type: string }
+
+jobs:
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: start ghactrl-agent
+        uses: easydev-org/easyactions/control@main
+        with:
+          release: v0.0.1
+          proxy-target: ${{ inputs.proxy-target }}
+      - name: hold the job open so the agent stays alive
+        run: sleep 900
