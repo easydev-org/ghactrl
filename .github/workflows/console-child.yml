@@ -1,0 +1,35 @@
+name: console-child
+
+# The CHILD runner for orch-fanout.yml. It is an ordinary console workflow - checkout + the ghactrl
+# action - PLUS a label and a max-runtime so the job ends cleanly on its own. It is dispatched BY the
+# orchestrator (not by hand), with jobname/secret/server as inputs plus `os` picking this runner.
+#
+# The agent dials the orchestrator's temporary relay (through its cloudflared quick tunnel) and waits
+# to be driven. `max-runtime` guarantees the job does not hang if the orchestrator goes away.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:               { required: false, type: string, default: ubuntu-latest }
+      jobname:          { required: true,  type: string }
+      secret:           { required: true,  type: string }
+      server:           { required: true,  type: string }
+      proxy-target:     { required: false, type: string }
+
+permissions:
+  contents: read
+
+jobs:
+  console:
+    runs-on: ${{ inputs.os }}
+    name: child ${{ inputs.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.8
+          proxy-target: ${{ inputs.proxy-target }}
+          label: ${{ inputs.os }}
+          max-runtime: "600"     # exit after 10 min even if never signalled
+          max-seconds: "660"

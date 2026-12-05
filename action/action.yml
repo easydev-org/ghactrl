@@ -81,6 +81,8 @@ runs:
         GHACTRL_PROXY: ${{ inputs.proxy-target }}
         GHACTRL_DETACH: ${{ inputs.detach }}
         GHACTRL_MAX_SECONDS: ${{ inputs.max-seconds }}
+        GHACTRL_LABEL: ${{ inputs.label }}
+        GHACTRL_MAX_RUNTIME: ${{ inputs.max-runtime }}
       run: |
         set -euo pipefail
         # MANUAL DISPATCH ONLY, and the three inputs must be present.
@@ -120,6 +122,8 @@ runs:
         export GHACTRL_INST="${GITHUB_RUN_ID:-run}-${GITHUB_RUN_ATTEMPT:-1}"
         echo "starting agent: job=${DISPATCH_JOBNAME} server=${DISPATCH_SERVER}"
         args=(-server "$DISPATCH_SERVER" -job "$DISPATCH_JOBNAME" -secret "$DISPATCH_SECRET" -inst "$GHACTRL_INST")
+        [ -n "${GHACTRL_LABEL:-}" ] && args+=(-label "$GHACTRL_LABEL")
+        [ "${GHACTRL_MAX_RUNTIME:-0}" -gt 0 ] 2>/dev/null && args+=(-max-runtime "${GHACTRL_MAX_RUNTIME}s")
         [ -n "${GHACTRL_PROXY:-}" ] && args+=(-proxy "$GHACTRL_PROXY")
         logf="${RUNNER_TEMP:-/tmp}/ghactrl-agent.log"
         # FOREGROUND BY DEFAULT: the step IS the console - it blocks until the job ends. This is the one

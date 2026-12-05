@@ -25,7 +25,7 @@ all: build
 proto:
 	protoc --go_out=. --go_opt=module=github.com/easydev-org/ghactrl protocol/ghactrl.proto
 
-build: build-server build-agent build-cli
+build: build-server build-agent build-cli build-orch
 
 build-agent:
 	@mkdir -p $(OUT)
@@ -53,6 +53,15 @@ build-cli:
 	  echo "  ghactrl-cli-$$os-$$arch$$ext"; \
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build $(GOFLAGS) \
 	    -o $(OUT)/ghactrl-cli-$$os-$$arch$$ext ./cmd/cli || exit 1; \
+	done
+
+build-orch:
+	@mkdir -p $(OUT)
+	@for p in $(SERVER_PLATFORMS); do \
+	  os=$${p%/*}; arch=$${p#*/}; \
+	  echo "  ghactrl-orch-$$os-$$arch"; \
+	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build $(GOFLAGS) \
+	    -o $(OUT)/ghactrl-orch-$$os-$$arch ./cmd/orch || exit 1; \
 	done
 
 clean:
