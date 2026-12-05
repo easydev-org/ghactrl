@@ -24,7 +24,7 @@ jobs:
           - { os: windows-2022,     arch: amd64 }
           - { os: windows-11-arm,   arch: arm64 }
           - { os: macos-latest,     arch: arm64 }
-          - { os: macos-13,         arch: amd64 }
+          - { os: macos-15-intel,   arch: amd64 }
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }} (${{ matrix.arch }})
     steps:
