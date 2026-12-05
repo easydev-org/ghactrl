@@ -200,3 +200,8 @@ Every flag overrides the config file for that one run.
   public subdomain for the proxy.
 - A dispatch prints the jobname, secret, address and expiry before it calls GitHub, so a failed dispatch
   does not lose the secret.
+- **Commands run concurrently.** Each operator line executes in its own goroutine and its result comes
+  back keyed by command id, so a long command (or a backgrounded one) never blocks the next. A line like
+  `nohup python3 job.py >log 2>&1 & echo started` returns immediately with `started` — the agent does
+  not wait for the background process. (The agent captures output to a file, not a pipe, so a background
+  grandchild holding the write end cannot stall it.)
