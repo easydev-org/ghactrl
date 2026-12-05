@@ -537,7 +537,15 @@ func sha256File(path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+var dispatchMu sync.Mutex // GitHub dislikes rapid concurrent dispatches; serialize + the before/after run-id scan is then race-free
+
 func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) (int64, error) {
+	dispatchMu.Lock()
+	defer dispatchMu.Unlock()
+	return ghDispatchOnce(token, repo, workflow, ref, inputs)
+}
+
+func ghDispatchOnce(token, repo, workflow, ref string, inputs map[string]string) (int64, error) {
 	before := newestRunID(token, repo, workflow)
 	body, _ := json.Marshal(map[string]any{"ref": ref, "inputs": inputs})
 	url := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", repo, workflow)
@@ -545,15 +553,27 @@ func ghDispatch(token, repo, workflow, ref string, inputs map[string]string) (in
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return 0, err
+	var lastErr error
+	for attempt := 1; attempt <= 4; attempt++ {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			lastErr = err
+		} else {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusNoContent {
+				lastErr = nil
+				goto dispatched
+			}
+			lastErr = fmt.Errorf("dispatch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+			if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+				return 0, lastErr // a 4xx will not succeed on retry
+			}
+		}
+		time.Sleep(time.Duration(attempt) * 2 * time.Second)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return 0, fmt.Errorf("dispatch HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
-	}
+	return 0, lastErr
+dispatched:
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if id := newestRunID(token, repo, workflow); id > before {
