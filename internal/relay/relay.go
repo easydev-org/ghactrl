@@ -819,6 +819,65 @@ func (rl *Relay) handleProbeJob(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, ji)
 }
 
+// /probe/follow?jobname=J&id=I  ->  Server-Sent Events: streams a running job's new output as it grows,
+// then a final event with the exit code. `curl -N` it to watch a step live.
+func (rl *Relay) handleProbeFollow(w http.ResponseWriter, req *http.Request) {
+	name, id := req.URL.Query().Get("jobname"), req.URL.Query().Get("id")
+	if name == "" || id == "" {
+		http.Error(w, "jobname and id required", http.StatusBadRequest)
+		return
+	}
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	fl.Flush()
+
+	cl, raw, err := rl.probeDial(req, name)
+	if err != nil {
+		fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+		fl.Flush()
+		return
+	}
+	defer raw.Close()
+	defer cl.Close()
+
+	var since int64
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		default:
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), 15*time.Second)
+		ji, err := cl.Job(ctx, id, since, false)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+			fl.Flush()
+			return
+		}
+		if ji.Output != "" {
+			since += int64(len(ji.Output))
+			b, _ := json.Marshal(map[string]any{"output": ji.Output, "state": ji.State, "since": since})
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			fl.Flush()
+		}
+		if ji.State != "running" {
+			fmt.Fprintf(w, "event: done\ndata: %s\n\n", mustJSON(map[string]any{"exit": ji.Exit, "state": ji.State}))
+			fl.Flush()
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
+
 func (r *relay) handleIdent(w http.ResponseWriter, req *http.Request) {
 	u, ok := r.st.identityFor(req.URL.Query().Get("jobname"))
 	if !ok {
@@ -992,6 +1051,7 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/lease", rl.handleLease)
 	mux.HandleFunc("/probe/jobs", rl.handleProbeJobs)
 	mux.HandleFunc("/probe/job", rl.handleProbeJob)
+	mux.HandleFunc("/probe/follow", rl.handleProbeFollow)
 	mux.HandleFunc("/ws", rl.handleWS)
 	mux.HandleFunc("/", rl.proxyHandler)
 	return mux
