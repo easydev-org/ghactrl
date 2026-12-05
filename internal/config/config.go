@@ -15,6 +15,7 @@ type Target struct {
 	Repo     string `toml:"repo"`
 	Workflow string `toml:"workflow"`
 	Ref      string `toml:"ref"`
+	OS       string `toml:"os"` // optional default runner label for a console target
 }
 
 type Config struct {

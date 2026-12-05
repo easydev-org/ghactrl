@@ -42,6 +42,8 @@ func main() {
 		cmdDispatch(cfg, os.Args[2:])
 	case "operator":
 		cmdOperator(cfg, os.Args[2:])
+	case "install-workflow":
+		cmdInstallWorkflow(os.Args[2:])
 	default:
 		usage()
 	}
@@ -57,6 +59,7 @@ func usage() {
   register [--name N --email E --avatar U]
   dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T]
   operator --job J [--exec L] [--setproxy TARGET] [--server S]
+  install-workflow [--dir REPO] [--name console.yml] [--force]   write the console workflow into a repo
 
 Every flag overrides the config file (~/.config/ghactrl/config).`)
 	os.Exit(2)
@@ -160,13 +163,14 @@ func cmdDispatch(cfg *config.Config, args []string) {
 	workflow := fs.String("workflow", "", "workflow file (overrides target)")
 	ref := fs.String("ref", "", "git ref (overrides target)")
 	token := fs.String("token", "", "GitHub token (overrides config)")
+	osFlag := fs.String("os", "", "runner label input (os=...); default from target")
 	var extra stringSlice
 	fs.Var(&extra, "input", "extra workflow input as key=value (repeatable); may override jobname/secret/server")
 	fs.Parse(args)
 
 	srv := pick(*server, cfg.Server)
 	tok := pick(*token, cfg.GitHubToken)
-	rp, wf, rf := *repo, *workflow, *ref
+	rp, wf, rf, osLabel := *repo, *workflow, *ref, *osFlag
 	if *targetName != "" {
 		t, ok := cfg.Targets[*targetName]
 		if !ok {
@@ -174,6 +178,7 @@ func cmdDispatch(cfg *config.Config, args []string) {
 			os.Exit(2)
 		}
 		rp, wf, rf = pick(*repo, t.Repo), pick(*workflow, t.Workflow), pick(*ref, t.Ref)
+		osLabel = pick(*osFlag, t.OS)
 	}
 	if rf == "" {
 		rf = "main"
@@ -208,6 +213,9 @@ func cmdDispatch(cfg *config.Config, args []string) {
 	fmt.Printf("job=%s\nsecret=%s\naddr=%s\nexpires=%d\n", *job, sec.Secret, info.Addr, sec.Expires)
 
 	inputs := map[string]string{"jobname": *job, "secret": sec.Secret, "server": info.Addr}
+	if osLabel != "" {
+		inputs["os"] = osLabel
+	}
 	for _, kv := range extra {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {

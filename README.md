@@ -81,34 +81,56 @@ jobs:
 
 ## Use
 
-Register an identity once, and store a repo+workflow as a named target:
+Register an identity once:
 
 ```sh
 ghactrl-cli register
-ghactrl-cli target add mysite --repo org/site --workflow console.yml --ref main
 ```
 
-Dispatch a job (mints the secret and starts the workflow):
+**Add a console to a repository.** A console is a small dedicated workflow (checkout + the action) that
+you copy into each repo you want to drive. The CLI writes it for you:
+
+```sh
+cd /path/to/that/repo
+ghactrl-cli install-workflow          # writes .github/workflows/console.yml
+git add .github/workflows/console.yml && git commit -m "add ghactrl console" && git push
+```
+
+Then remember it as a named target (optionally with a default runner OS):
+
+```sh
+ghactrl-cli target add mysite --repo org/site --workflow console.yml --ref main
+ghactrl-cli target add mywin  --repo org/site --workflow console.yml --os windows-latest
+```
+
+**Dispatch** (mints the secret and starts the workflow on ONE runner):
 
 ```sh
 ghactrl-cli dispatch --target mysite --job myjob --user agent-A
 ```
 
-Drive it:
+**Drive it** from your machine (works whatever the runner's OS):
 
 ```sh
-ghactrl-cli operator --job myjob                          # interactive
-ghactrl-cli operator --job myjob --exec "df -h; nproc"    # one command
+ghactrl-cli operator --job myjob --exec "df -h; nproc"
 ```
 
-Publish a service running inside the job at `https://myjob.<your-visitor-domain>`:
+**Publish a service** running inside the job at `https://myjob.<your-visitor-domain>`:
 
 ```sh
-ghactrl-cli dispatch --target mysite --job myjob --user agent-A   # start the job
-# then, either pass proxy-target at dispatch time, or at runtime:
 ghactrl-cli operator --job myjob --setproxy http://localhost:8080
-ghactrl-cli operator --job myjob --setproxy ""                    # stop publishing
+ghactrl-cli operator --job myjob --setproxy ""                    # stop
 ```
+
+---
+
+## Adding a console to a repository
+
+Every repo that should be drivable has ONE small workflow (a **dedicated console workflow**, not a step
+inserted into existing jobs - the step blocks for as long as the console is open). It is just
+`checkout` + the ghactrl action; `ghactrl-cli install-workflow` writes it. The runner is chosen by the
+`os` dispatch input, so one dispatch runs on one runner (not a matrix). See
+[`action/README.md`](action/README.md) and [`action/examples/console-one.yml`](action/examples/console-one.yml).
 
 ---
 
@@ -117,10 +139,11 @@ ghactrl-cli operator --job myjob --setproxy ""                    # stop publish
 ```
 config set <server|github_token|name|email> <value>
 config show
-target add <alias> --repo R --workflow W [--ref main]
+target add <alias> --repo R --workflow W [--ref main] [--os LABEL]
 target ls
 register [--name N --email E --avatar U]
-dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T] [--input K=V ...]
+install-workflow [--dir REPO] [--name console.yml] [--force]
+dispatch --job J [--user U] [--target T | --repo R --workflow W] [--os LABEL] [--server S] [--token T] [--input K=V ...]
 operator --job J [--exec L] [--setproxy TARGET] [--server S]
 ```
 

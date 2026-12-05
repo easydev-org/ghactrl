@@ -86,7 +86,7 @@ func cmdTarget(cfg *config.Config, args []string) {
 	case "ls":
 		for _, k := range sortedKeys(cfg.Targets) {
 			t := cfg.Targets[k]
-			fmt.Printf("%-16s repo=%s workflow=%s ref=%s\n", k, t.Repo, t.Workflow, t.Ref)
+			fmt.Printf("%-16s repo=%s workflow=%s ref=%s os=%s\n", k, t.Repo, t.Workflow, t.Ref, t.OS)
 		}
 	case "add":
 		if len(args) < 2 {
@@ -98,14 +98,15 @@ func cmdTarget(cfg *config.Config, args []string) {
 		repo := fs.String("repo", "", "org/repo")
 		workflow := fs.String("workflow", "", "workflow file")
 		ref := fs.String("ref", "main", "git ref")
+		osLabel := fs.String("os", "", "default runner label for this target (e.g. windows-latest)")
 		fs.Parse(args[2:])
 		if *repo == "" || *workflow == "" {
 			fmt.Fprintln(os.Stderr, "target add needs --repo and --workflow")
 			os.Exit(2)
 		}
-		cfg.Targets[alias] = config.Target{Repo: *repo, Workflow: *workflow, Ref: *ref}
+		cfg.Targets[alias] = config.Target{Repo: *repo, Workflow: *workflow, Ref: *ref, OS: *osLabel}
 		saveOrDie(cfg)
-		fmt.Fprintf(os.Stderr, "target %q saved (repo=%s workflow=%s ref=%s)\n", alias, *repo, *workflow, *ref)
+		fmt.Fprintf(os.Stderr, "target %q saved (repo=%s workflow=%s ref=%s os=%s)\n", alias, *repo, *workflow, *ref, *osLabel)
 	default:
 		fmt.Fprintln(os.Stderr, "usage: ghactrl-cli target add <alias> ... | target ls")
 		os.Exit(2)

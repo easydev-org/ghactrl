@@ -11,8 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: "the runner label (exactly one runner)"
-        required: true
+        description: "the runner label (exactly one runner); defaults to ubuntu-latest"
+        required: false
         type: string
         default: ubuntu-latest
       jobname:
