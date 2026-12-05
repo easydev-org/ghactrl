@@ -127,3 +127,9 @@ func sortedKeys(m map[string]config.Target) []string {
 	sort.Strings(ks)
 	return ks
 }
+
+// stringSlice is a flag.Value that can be repeated: --input a=1 --input b=2.
+type stringSlice []string
+
+func (s *stringSlice) String() string     { return strings.Join(*s, ",") }
+func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }

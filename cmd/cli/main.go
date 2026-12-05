@@ -160,6 +160,8 @@ func cmdDispatch(cfg *config.Config, args []string) {
 	workflow := fs.String("workflow", "", "workflow file (overrides target)")
 	ref := fs.String("ref", "", "git ref (overrides target)")
 	token := fs.String("token", "", "GitHub token (overrides config)")
+	var extra stringSlice
+	fs.Var(&extra, "input", "extra workflow input as key=value (repeatable); may override jobname/secret/server")
 	fs.Parse(args)
 
 	srv := pick(*server, cfg.Server)
@@ -205,9 +207,18 @@ func cmdDispatch(cfg *config.Config, args []string) {
 	}
 	fmt.Printf("job=%s\nsecret=%s\naddr=%s\nexpires=%d\n", *job, sec.Secret, info.Addr, sec.Expires)
 
+	inputs := map[string]string{"jobname": *job, "secret": sec.Secret, "server": info.Addr}
+	for _, kv := range extra {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			fmt.Fprintf(os.Stderr, "bad --input %q: need key=value\n", kv)
+			os.Exit(2)
+		}
+		inputs[k] = v
+	}
 	body, _ := json.Marshal(map[string]any{
 		"ref":    rf,
-		"inputs": map[string]string{"jobname": *job, "secret": sec.Secret, "server": info.Addr},
+		"inputs": inputs,
 	})
 	u := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", rp, wf)
 	req, _ := http.NewRequest("POST", u, bytes.NewReader(body))

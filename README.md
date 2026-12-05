@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.2
+          release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
       - run: sleep 3600        # keep the job open while you work; otherwise it ends and the agent stops
 ```
@@ -120,7 +120,7 @@ config show
 target add <alias> --repo R --workflow W [--ref main]
 target ls
 register [--name N --email E --avatar U]
-dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T]
+dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T] [--input K=V ...]
 operator --job J [--exec L] [--setproxy TARGET] [--server S]
 ```
 
