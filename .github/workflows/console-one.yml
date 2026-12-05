@@ -1,0 +1,59 @@
+name: console-one
+
+# ONE DISPATCH -> ONE CONSOLE ON ONE RUNNER. The runner label comes from a DISPATCH INPUT, so this starts
+# exactly one agent on the OS you ask for (no hardcoded 6-way matrix). A local `ghactrl-cli operator`
+# then drives that agent from your machine.
+#
+# `runs-on: ${{ inputs.os }}` accepts any GitHub label: ubuntu-latest, ubuntu-26.04-arm, windows-latest,
+# windows-11-arm, macos-latest, macos-26-intel, ...
+#
+# The ghactrl action starts the agent and RETURNS; the `sleep` below keeps the job open while the
+# operator works (the agent is killed when the job ends).
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "the runner label (exactly one runner)"
+        required: true
+        type: string
+        default: ubuntu-latest
+      jobname:
+        description: "console name (required by the control action)"
+        required: true
+        type: string
+      secret:
+        description: "one-time secret"
+        required: true
+        type: string
+      server:
+        description: "wss://<relay>/ws"
+        required: true
+        type: string
+      proxy-target:
+        description: "optional local service to publish, e.g. http://localhost:8080"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  console:
+    runs-on: ${{ inputs.os }}
+    name: ${{ inputs.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: start ghactrl-agent
+        uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.3
+          proxy-target: ${{ inputs.proxy-target }}
+
+      - name: hold the job open so the agent stays alive
+        shell: bash
+        run: |
+          echo "agent started; RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+          sleep 1200
