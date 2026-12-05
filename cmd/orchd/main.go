@@ -161,6 +161,14 @@ func main() {
 		}
 		writeJSON(w, 200, map[string]any{"written": len(files)})
 	})
+	mux.HandleFunc("/finish", func(w http.ResponseWriter, r *http.Request) {
+		job := r.URL.Query().Get("jobname")
+		if err := srv.Finish(r.Context(), job); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"finished": job})
+	})
 	mux.HandleFunc("/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if err := srv.Cancel(r.URL.Query().Get("jobname")); err != nil {
 			http.Error(w, err.Error(), 500)

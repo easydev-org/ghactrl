@@ -80,7 +80,17 @@ func main() {
 
 	// Reconnect both channels with backoff forever.
 	go runControl(ctx, ag, controlURL, getTgt, *maxDown)
-	runProxy(ctx, *serverFlag, *job, *secret, *inst, getTgt, setTgt)
+	go runProxy(ctx, *serverFlag, *job, *secret, *inst, getTgt, setTgt)
+
+	// A Shutdown op from the orchestrator means "finish cleanly": exit(0) so the runner's job ends as
+	// SUCCESS, not cancelled. This is the graceful finish that replaces cancelling the run.
+	select {
+	case <-ag.ShutdownCh():
+		log.Printf("shutdown requested; exiting cleanly")
+		os.Exit(0)
+	case <-ctx.Done():
+		os.Exit(0)
+	}
 }
 
 // runControl dials the control WebSocket and serves agentkit over it, reconnecting with backoff.

@@ -426,6 +426,27 @@ func (s *Server) PutTree(ctx context.Context, jobname string, files map[string][
 	return nil
 }
 
+// Finish asks a child's agent to shut down cleanly (exit 0), so its GitHub run concludes SUCCESS
+// instead of being cancelled. This is the preferred way to end a child that has finished its work.
+func (s *Server) Finish(ctx context.Context, jobname string) error {
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
+	defer cl.Close()
+	fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := cl.Ping(fctx); err != nil {
+		return fmt.Errorf("ping: %w", err)
+	}
+	if err := cl.Shutdown(fctx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	log.Printf("orch: %s finished cleanly (agent will exit 0)", jobname)
+	return nil
+}
+
 // Cancel cancels a child's GitHub run (releases the runner) and forgets it.
 func (s *Server) Cancel(jobname string) error {
 	s.mu.Lock()
