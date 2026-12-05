@@ -148,7 +148,11 @@ func cmdRegister(cfg *config.Config, args []string) {
 	require("name", n)
 	require("email", e)
 	var out struct {
-		User pb.User `json:"user"`
+		User struct {
+			Name   string `json:"Name"`
+			Email  string `json:"Email"`
+			Avatar string `json:"Avatar"`
+		} `json:"user"`
 	}
 	if err := doJSON("POST", httpBase(srv)+"/register", "",
 		map[string]string{"name": n, "email": e, "avatar": *avatar}, &out); err != nil {
@@ -274,61 +278,37 @@ func cmdOperator(cfg *config.Config, args []string) {
 	require("server", srv)
 	require("job (--job)", *job)
 
-	c, err := dialOperator(srv, *job)
+	if doSet {
+		setProxyTarget(srv, *job, *setproxy)
+		return
+	}
+
+	c, conn, err := dialAgentkit(cfg, srv, *job)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
 	}
+	defer conn.Close()
 	defer c.Close()
-	c.SetReadLimit(32 << 20)
-
-	if doSet {
-		b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Setproxy{Setproxy: &pb.SetProxy{Target: *setproxy}}})
-		c.WriteMessage(websocket.BinaryMessage, b)
-		for {
-			_, msg, err := c.ReadMessage()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "no ack:", err)
-				os.Exit(1)
-			}
-			var f pb.Frame
-			if proto.Unmarshal(msg, &f) == nil && f.GetAck() != nil {
-				if f.GetAck().Error != "" {
-					fmt.Fprintln(os.Stderr, "ack error:", f.GetAck().Error)
-					os.Exit(1)
-				}
-				fmt.Fprintf(os.Stderr, "proxy target now %q\n", f.GetAck().Target)
-				return
-			}
-		}
-	}
-
-	tc := &taskConn{c: c}
-	if err := tc.waitAgent(); err != nil {
+	if err := waitAgent(c, 30*time.Second); err != nil {
 		fmt.Fprintln(os.Stderr, "no agent in job:", err)
 		os.Exit(1)
 	}
 
 	if *exec != "" {
-		id := newTaskID()
-		ack, err := tc.start(id, *exec, "")
+		ctx, cancel := contextWithTimeout(30 * time.Second)
+		id, err := c.Start(ctx, *exec)
+		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "start:", err)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stderr, "task %s started (pid %d)\n", ack.Id, ack.Pid)
-		ti, err := tc.follow(id)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "follow:", err)
-			os.Exit(1)
-		}
-		fmt.Fprintf(os.Stderr, "[exit %d]\n", ti.Exit)
-		os.Exit(int(ti.Exit))
+		os.Exit(followJob(c, id))
 	}
 
-	// Interactive: each line starts a task and follows it in its own goroutine, so several commands
+	// Interactive: each line starts a job and is followed in its own goroutine, so several commands
 	// (or a long/backgrounded one) can run at once without blocking the prompt.
-	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave); each line becomes a task")
+	fmt.Fprintln(os.Stderr, "operator: type a shell line (Ctrl-D to leave); each line becomes a job")
 	sc := bufio.NewScanner(os.Stdin)
 	var wg sync.WaitGroup
 	for sc.Scan() {
@@ -336,41 +316,58 @@ func cmdOperator(cfg *config.Config, args []string) {
 		if line == "" {
 			continue
 		}
-		id := newTaskID()
-		ack, err := tc.start(id, line, "")
+		ctx, cancel := contextWithTimeout(30 * time.Second)
+		id, err := c.Start(ctx, line)
+		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "start:", err)
 			continue
 		}
-		fmt.Fprintf(os.Stderr, "[task %s pid %d]\n", ack.Id, ack.Pid)
+		fmt.Fprintf(os.Stderr, "[job %s]\n", id)
 		wg.Add(1)
 		go func(id string) {
 			defer wg.Done()
-			for {
-				ti, err := tc.get(id)
-				if err != nil {
-					return
-				}
-				if ti.State != "running" {
-					if ti.Output != "" {
-						fmt.Printf("--- %s (exit %d) ---\n%s", id, ti.Exit, ti.Output)
-					}
-					fmt.Fprintf(os.Stderr, "[task %s exit %d]\n", id, ti.Exit)
-					return
-				}
-				time.Sleep(300 * time.Millisecond)
+			ctx, cancel := contextWithCancel()
+			defer cancel()
+			j, err := c.Follow(ctx, id, func(s string) {
+				fmt.Printf("--- %s ---\n%s", id, s)
+			})
+			if err == nil {
+				fmt.Fprintf(os.Stderr, "[job %s exit %d]\n", id, j.Exit)
 			}
 		}(id)
 	}
 	wg.Wait()
 }
 
-func dialOperator(server, job string) (*websocket.Conn, error) {
-	u := fmt.Sprintf("%s?role=operator&jobname=%s", wsPath(server), job)
-	h := http.Header{}
-	if k := operatorKey(); k != "" {
-		h.Set("Authorization", "Bearer "+k)
-	}
+// setProxyTarget is an operator-side control frame sent on the PROXY channel: the relay forwards it to
+// the agent's proxy bridge, which updates the local target. It is separate from the agentkit control
+// channel because the proxy is relay-terminated.
+func setProxyTarget(server, job, target string) {
+	u := fmt.Sprintf("%s?role=proxy&jobname=%s", wsPath(server), job)
+	h := operatorHeader()
 	c, _, err := websocket.DefaultDialer.Dial(u, h)
-	return c, err
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "connect:", err)
+		os.Exit(1)
+	}
+	defer c.Close()
+	b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Setproxy{Setproxy: &pb.SetProxy{Target: target}}})
+	c.WriteMessage(websocket.BinaryMessage, b)
+	for {
+		_, msg, err := c.ReadMessage()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "no ack:", err)
+			os.Exit(1)
+		}
+		var f pb.Frame
+		if proto.Unmarshal(msg, &f) == nil && f.GetAck() != nil {
+			if f.GetAck().Error != "" {
+				fmt.Fprintln(os.Stderr, "ack error:", f.GetAck().Error)
+				os.Exit(1)
+			}
+			fmt.Fprintf(os.Stderr, "proxy target now %q\n", f.GetAck().Target)
+			return
+		}
+	}
 }

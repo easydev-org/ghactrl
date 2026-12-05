@@ -1,16 +1,26 @@
-// Command ghactrl-agent runs INSIDE a GitHub Actions job. It dials the server with the one-time SECRET
-// from the dispatch (never a key), adopts the identity the server confirms (git user.name/email), runs
-// the shell lines an operator sends, AND forwards public HTTP for <jobname>.<domain> to a local target.
+// Command ghactrl-agent runs INSIDE a GitHub Actions job. It is a thin shell around agentkit:
 //
-// ONE WebSocket carries all of it. The target can be set at startup (-proxy) or changed at runtime by
-// the operator's SetProxy frame - no redispatch needed.
+//   - the CONTROL channel is agentkit itself. The agent dials out to the relay and serves the agentkit
+//     protocol (jobs, files, scripts, env, net_ifaces) over that WebSocket. The operator's client talks
+//     to it END-TO-END; the relay only pumps bytes. So every agentkit op works here with no new relay
+//     code.
 //
-//	ghactrl-agent -server wss://relay.example.com/ws -job myjob -secret S [-proxy http://localhost:8080]
+//   - the PROXY channel is a second WebSocket to the relay for the public subdomain: the relay sends an
+//     Http frame, the agent forwards it to the local target and answers HttpResp. This is the one
+//     channel the relay understands, because it terminates public HTTP.
+//
+//   - IDENTITY: the agent adopts the registered git user.name/email by asking the relay's /ident for
+//     its jobname (the dispatch recorded it).
+//
+//     ghactrl-agent -server wss://relay/ws -job myjob -secret S [-proxy http://localhost:8080]
 package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"flag"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -22,17 +32,20 @@ import (
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/easydev-org/agentkit/server"
+	"github.com/easydev-org/agentkit/ws"
+
 	pb "github.com/easydev-org/ghactrl/protocol/gen"
 )
 
 func main() {
-	server := flag.String("server", os.Getenv("GHACTRL_SERVER"), "wss://<relay>/ws (from the dispatch)")
+	serverFlag := flag.String("server", os.Getenv("GHACTRL_SERVER"), "wss://<relay>/ws (from the dispatch)")
 	job := flag.String("job", os.Getenv("GHACTRL_JOB"), "jobname (from the dispatch)")
 	secret := flag.String("secret", os.Getenv("GHACTRL_SECRET"), "one-time secret (from the dispatch)")
 	inst := flag.String("inst", os.Getenv("GHACTRL_INST"), "instance id (own reconnects keep the same secret)")
 	target := flag.String("proxy", "", "initial local target to publish, e.g. http://localhost:8080")
 	flag.Parse()
-	if *server == "" || *job == "" || *secret == "" {
+	if *serverFlag == "" || *job == "" || *secret == "" {
 		log.Fatal("ghactrl-agent needs -server, -job and -secret")
 	}
 	if *inst == "" {
@@ -44,124 +57,96 @@ func main() {
 	getTgt := func() string { mu.Lock(); defer mu.Unlock(); return tgt }
 	setTgt := func(s string) { mu.Lock(); tgt = s; mu.Unlock() }
 
+	// Adopt the job's registered identity once.
+	if u, err := identAt(*serverFlag, *job); err == nil && u.Name != "" {
+		setGitIdentity(u.Name, u.Email)
+		log.Printf("identity: %s <%s>", u.Name, u.Email)
+	}
+
+	// agentkit serves the CONTROL channel. It is the same Agent across reconnects, so jobs survive.
+	ag := server.New(server.Options{Root: mustCwd()})
+	controlURL := *serverFlag + "?role=runner&jobname=" + esc(*job) + "&secret=" + esc(*secret) + "&inst=" + esc(*inst)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Reconnect both channels with backoff forever.
+	go runControl(ctx, ag, controlURL, getTgt)
+	runProxy(ctx, *serverFlag, *job, *secret, *inst, getTgt, setTgt)
+}
+
+// runControl dials the control WebSocket and serves agentkit over it, reconnecting with backoff.
+func runControl(ctx context.Context, ag *server.Agent, url string, getTgt func() string) {
+	dial := func(ctx context.Context) (io.ReadWriter, error) {
+		c, _, err := websocket.DefaultDialer.Dial(url, nil)
+		if err != nil {
+			return nil, err
+		}
+		c.SetReadLimit(32 << 20)
+		return ws.New(c), nil
+	}
+	_ = ag.Run(ctx, dial, server.RunOptions{Logf: log.Printf})
+}
+
+// runProxy dials the proxy WebSocket, serves relay Http frames to the local target, reconnecting.
+func runProxy(ctx context.Context, base, job, secret, inst string, getTgt func() string, setTgt func(string)) {
+	url := base + "?role=proxy&jobname=" + esc(job) + "&secret=" + esc(secret) + "&inst=" + esc(inst)
 	backoff := time.Second
 	for {
-		err := run(*server, *job, *secret, *inst, getTgt, setTgt)
-		if err == errRefused {
-			return // the jobname has another agent / bad secret: stop, do not fight
+		if ctx.Err() != nil {
+			return
 		}
-		log.Printf("connection ended: %v; reconnecting in %s", err, backoff)
+		c, _, err := websocket.DefaultDialer.Dial(url, nil)
+		if err != nil {
+			log.Printf("proxy dial: %v (retrying in %s)", err, backoff)
+			time.Sleep(backoff)
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		backoff = time.Second
+		c.SetReadLimit(32 << 20)
+		log.Printf("proxy bridge connected")
+		serveProxyConn(c, getTgt, setTgt)
+		c.Close()
+		log.Printf("proxy bridge ended; reconnecting")
 		time.Sleep(backoff)
-		if backoff < 30*time.Second {
-			backoff *= 2
-		}
 	}
 }
 
-var errRefused = &refusedErr{}
-
-type refusedErr struct{}
-
-func (*refusedErr) Error() string { return "refused" }
-
-func run(base, job, secret, inst string, getTgt func() string, setTgt func(string)) error {
-	u := base + "?role=runner&jobname=" + esc(job) + "&secret=" + esc(secret) + "&inst=" + esc(inst)
-	conn, _, err := websocket.DefaultDialer.Dial(u, nil)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	conn.SetReadLimit(32 << 20)
-
-	// Several commands may run at once (each in its own goroutine), so every write to the single
-	// WebSocket must be serialized: concurrent WriteMessage calls corrupt frames.
+func serveProxyConn(c *websocket.Conn, getTgt func() string, setTgt func(string)) {
 	var writeMu sync.Mutex
 	send := func(f *pb.Frame) {
 		b, _ := proto.Marshal(f)
 		writeMu.Lock()
-		_ = conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
-		_ = conn.WriteMessage(websocket.BinaryMessage, b)
+		_ = c.SetWriteDeadline(time.Now().Add(20 * time.Second))
+		_ = c.WriteMessage(websocket.BinaryMessage, b)
 		writeMu.Unlock()
 	}
-
-	tasks := newTaskTable()
-
 	for {
-		_, msg, err := conn.ReadMessage()
+		_, msg, err := c.ReadMessage()
 		if err != nil {
-			return err
+			return
 		}
 		var f pb.Frame
 		if proto.Unmarshal(msg, &f) != nil {
 			continue
 		}
 		switch {
-		case f.GetRefused() != nil:
-			log.Printf("REFUSED: %s", f.GetRefused().Reason)
-			return errRefused
-		case f.GetAttached() != nil:
-			a := f.GetAttached()
-			if a.Role == "runner" && a.Name != "" {
-				setGitIdentity(a.Name, a.Email)
-				log.Printf("identity: %s <%s>", a.Name, a.Email)
-			}
-			send(&pb.Frame{Payload: &pb.Frame_Ready{Ready: &pb.Ready{Pid: int64(os.Getpid()), Cwd: mustCwd(), Target: getTgt()}}})
+		case f.GetHttp() != nil:
+			h := f.GetHttp()
+			go func(h *pb.Http) {
+				status, hdrs, body := forwardTo(getTgt(), h)
+				send(&pb.Frame{Payload: &pb.Frame_Httpresp{Httpresp: &pb.HttpResp{
+					Id: h.Id, Status: int32(status), Headers: hdrs, Body: body}}})
+			}(h)
 		case f.GetSetproxy() != nil:
 			nt := f.GetSetproxy().Target
 			setTgt(nt)
 			log.Printf("proxy target set to %q", nt)
 			send(&pb.Frame{Payload: &pb.Frame_Ack{Ack: &pb.ProxyAck{Target: nt}}})
-		case f.GetCmd() != nil:
-			// Native async: start the task and ACK with its id/pid at once. The command runs on its own
-			// and writes to a file; the result is fetched later with TaskGet/TaskList, keyed by this id.
-			c := f.GetCmd()
-			t, err := tasks.start(c.Id, c.Line, c.Cwd)
-			if err != nil {
-				send(&pb.Frame{Payload: &pb.Frame_Taskack{Taskack: &pb.TaskAck{Id: c.Id}}})
-				log.Printf("task %s failed to start: %v", c.Id, err)
-				continue
-			}
-			log.Printf("task %s started pid=%d", c.Id, t.pid)
-			send(&pb.Frame{Payload: &pb.Frame_Taskack{Taskack: &pb.TaskAck{Id: c.Id, Pid: int64(t.pid)}}})
-		case f.GetTaskget() != nil:
-			g := f.GetTaskget()
-			if t := tasks.get(g.Id); t != nil {
-				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: t.info(g.Since).toProto()}})
-			} else {
-				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: (&taskInfo{id: g.Id, state: "unknown"}).toProto()}})
-			}
-		case f.GetTasklist() != nil:
-			infos := &pb.TaskInfos{}
-			for _, t := range tasks.all() {
-				ti := t.info(0).toProto()
-				ti.Output = "" // a listing carries metadata only; fetch output with TaskGet
-				infos.Tasks = append(infos.Tasks, ti)
-			}
-			send(&pb.Frame{Payload: &pb.Frame_Taskinfos{Taskinfos: infos}})
-		case f.GetTaskkill() != nil:
-			id := f.GetTaskkill().Id
-			if t := tasks.get(id); t != nil {
-				t.kill()
-				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: t.info(0).toProto()}})
-			} else {
-				send(&pb.Frame{Payload: &pb.Frame_Taskinfo{Taskinfo: (&taskInfo{id: id, state: "unknown"}).toProto()}})
-			}
-		case f.GetHttp() != nil:
-			h := f.GetHttp()
-			status, hdrs, body := forwardTo(getTgt(), h)
-			send(&pb.Frame{Payload: &pb.Frame_Httpresp{Httpresp: &pb.HttpResp{
-				Id: h.Id, Status: int32(status), Headers: hdrs, Body: body}}})
-		case f.GetPing() != nil:
-			send(&pb.Frame{Payload: &pb.Frame_Ping{Ping: &pb.Ping{At: time.Now().Unix()}}})
 		}
-	}
-}
-
-// toProto converts the internal snapshot into the wire type.
-func (ti *taskInfo) toProto() *pb.TaskInfo {
-	return &pb.TaskInfo{
-		Id: ti.id, Line: ti.line, State: ti.state, Exit: int32(ti.exit), Output: ti.output,
-		OutputBytes: ti.outputBytes, Truncated: ti.truncated, StartedUnix: ti.started, Pid: int64(ti.pid),
 	}
 }
 
@@ -171,8 +156,7 @@ func forwardTo(target string, h *pb.Http) (int, map[string]string, []byte) {
 		return 502, map[string]string{"content-type": "text/plain"}, []byte("this job has no proxy target set")
 	}
 	url := strings.TrimRight(target, "/") + h.Path
-	var body = bytes.NewReader(h.Body)
-	req, err := http.NewRequest(h.Method, url, body)
+	req, err := http.NewRequest(h.Method, url, bytes.NewReader(h.Body))
 	if err != nil {
 		return 502, map[string]string{"content-type": "text/plain"}, []byte("proxy: " + err.Error())
 	}
@@ -205,50 +189,40 @@ func forwardTo(target string, h *pb.Http) (int, map[string]string, []byte) {
 	return resp.StatusCode, hdrs, out
 }
 
-// setGitIdentity writes .git config for the job's working directory so commits are attributed to the
-// declared user. It uses the current working directory (the checked-out repo).
+// identAt asks the relay for the identity registered for this jobname (the dispatch recorded it).
+func identAt(server, job string) (user, error) {
+	base := strings.TrimSuffix(server, "/ws")
+	base = strings.Replace(base, "wss://", "https://", 1)
+	base = strings.Replace(base, "ws://", "http://", 1)
+	resp, err := http.Get(base + "/ident?jobname=" + esc(job))
+	if err != nil {
+		return user{}, err
+	}
+	defer resp.Body.Close()
+	var u user
+	if resp.StatusCode != 200 {
+		return user{}, nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&u); err != nil {
+		return user{}, err
+	}
+	return u, nil
+}
+
+type user struct {
+	Name   string `json:"who"`
+	Email  string `json:"email"`
+	Avatar string `json:"avatar"`
+}
+
+// setGitIdentity writes .git config for the job's working directory.
 func setGitIdentity(name, email string) {
 	runQuiet("git", "config", "user.name", name)
 	runQuiet("git", "config", "user.email", email)
 }
 
 func runQuiet(name string, args ...string) {
-	c := exec.Command(name, args...)
-	c.Run()
-}
-
-// runLine runs a line SYNCHRONOUSLY and returns its output. The agent itself no longer uses it (it
-// starts a task instead), but it stays as the simple primitive the tests drive.
-func runLine(line, cwd string) (string, int) {
-	argv := shellCommand(line)
-	cmd := exec.Command(argv[0], argv[1:]...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	// IMPORTANT: write to real files, not to an in-memory bytes.Buffer. With a non-*os.File Writer,
-	// os/exec creates a pipe and copies it in a goroutine, and cmd.Run waits for that copy to hit EOF.
-	// A backgrounded grandchild (`nohup ... &`) inherits the pipe's write end and keeps it open forever,
-	// so Run would block long after the shell itself exited. Files have no such EOF dependency: Run
-	// returns as soon as the direct child (the shell) exits, however long the background job lives.
-	f, err := os.CreateTemp("", "ghactrl-out-*")
-	if err != nil {
-		return "agent: " + err.Error(), 127
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	cmd.Stdout, cmd.Stderr = f, f
-	err = cmd.Run()
-	out, _ := os.ReadFile(f.Name())
-	code := 0
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		} else {
-			out = append(out, []byte("\nagent: "+err.Error())...)
-			code = 127
-		}
-	}
-	return string(out), code
+	exec.Command(name, args...).Run()
 }
 
 func mustCwd() string { c, _ := os.Getwd(); return c }

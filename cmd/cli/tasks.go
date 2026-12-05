@@ -1,216 +1,114 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"google.golang.org/protobuf/proto"
+
+	"github.com/easydev-org/agentkit/client"
+	agentkitpb "github.com/easydev-org/agentkit/protocol/gen"
+	"github.com/easydev-org/agentkit/ws"
 
 	"github.com/easydev-org/ghactrl/internal/config"
-	pb "github.com/easydev-org/ghactrl/protocol/gen"
 )
 
-// taskConn is a tiny operator-side client for the async task protocol: start a task, then poll its
-// state/output by id. The agent answers at once with the pid; the command itself keeps running.
-//
-// The gorilla connection allows only one reader at a time, so every request/response cycle is
-// serialized by reqMu; that makes it safe for several tasks to be started and followed concurrently.
-type taskConn struct {
-	c     *websocket.Conn
-	reqMu sync.Mutex
-}
-
-func dialTask(server, job string) (*taskConn, error) {
-	c, err := dialOperator(server, job)
+// dialAgentkit opens the CONTROL WebSocket to the relay and wraps it as an agentkit client. The relay
+// is a dumb byte pump on this channel, so the client talks to the agent's agentkit server END-TO-END.
+func dialAgentkit(cfg *config.Config, server, job string) (*client.Client, *websocket.Conn, error) {
+	u := fmt.Sprintf("%s?role=operator&jobname=%s", wsPath(server), job)
+	h := operatorHeader()
+	c, _, err := websocket.DefaultDialer.Dial(u, h)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return &taskConn{c: c}, nil
+	c.SetReadLimit(32 << 20)
+	return client.New(ws.New(c), ""), c, nil
 }
 
-func (tc *taskConn) send(f *pb.Frame) error {
-	b, _ := proto.Marshal(f)
-	return tc.c.WriteMessage(websocket.BinaryMessage, b)
-}
-
-// start sends Cmd and waits for its TaskAck (the pid), NOT for the output.
-func (tc *taskConn) start(id, line, cwd string) (*pb.TaskAck, error) {
-	tc.reqMu.Lock()
-	defer tc.reqMu.Unlock()
-	if err := tc.send(&pb.Frame{Payload: &pb.Frame_Cmd{Cmd: &pb.Cmd{Id: id, Line: line, Cwd: cwd}}}); err != nil {
-		return nil, err
-	}
-	if err := tc.c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return nil, err
-	}
-	defer tc.c.SetReadDeadline(time.Time{})
+// waitAgent blocks until the relay has an agent for the job by pinging; a relay with no agent simply
+// buffers nothing (the ping is answered by the agent once it connects, or times out).
+func waitAgent(c *client.Client, d time.Duration) error {
+	deadline := time.Now().Add(d)
 	for {
-		_, msg, err := tc.c.ReadMessage()
-		if err != nil {
-			return nil, err
-		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) != nil {
-			continue
-		}
-		if a := f.GetTaskack(); a != nil && a.Id == id {
-			return a, nil
-		}
-	}
-}
-
-// get fetches one task's current state and output (from the start).
-func (tc *taskConn) get(id string) (*pb.TaskInfo, error) {
-	return tc.getSince(id, 0)
-}
-
-// getSince fetches one task, returning output only from byte `since` (for cheap tailing).
-func (tc *taskConn) getSince(id string, since int64) (*pb.TaskInfo, error) {
-	return tc.readInfo(&pb.Frame{Payload: &pb.Frame_Taskget{Taskget: &pb.TaskGet{Id: id, Since: since}}}, id)
-}
-
-// kill stops a task and returns its final state.
-func (tc *taskConn) kill(id string) (*pb.TaskInfo, error) {
-	return tc.readInfo(&pb.Frame{Payload: &pb.Frame_Taskkill{Taskkill: &pb.TaskKill{Id: id}}}, id)
-}
-
-func (tc *taskConn) readInfo(req *pb.Frame, id string) (*pb.TaskInfo, error) {
-	tc.reqMu.Lock()
-	defer tc.reqMu.Unlock()
-	if err := tc.send(req); err != nil {
-		return nil, err
-	}
-	if err := tc.c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return nil, err
-	}
-	defer tc.c.SetReadDeadline(time.Time{})
-	for {
-		_, msg, err := tc.c.ReadMessage()
-		if err != nil {
-			return nil, err
-		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) != nil {
-			continue
-		}
-		if ti := f.GetTaskinfo(); ti != nil && ti.Id == id {
-			return ti, nil
-		}
-	}
-}
-
-// list fetches every task on the job's agent.
-func (tc *taskConn) list() ([]*pb.TaskInfo, error) {
-	tc.reqMu.Lock()
-	defer tc.reqMu.Unlock()
-	if err := tc.send(&pb.Frame{Payload: &pb.Frame_Tasklist{Tasklist: &pb.TaskList{}}}); err != nil {
-		return nil, err
-	}
-	if err := tc.c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return nil, err
-	}
-	defer tc.c.SetReadDeadline(time.Time{})
-	for {
-		_, msg, err := tc.c.ReadMessage()
-		if err != nil {
-			return nil, err
-		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) != nil {
-			continue
-		}
-		if tis := f.GetTaskinfos(); tis != nil {
-			return tis.Tasks, nil
-		}
-	}
-}
-
-func (tc *taskConn) Close() error { return tc.c.Close() }
-
-// waitAgent blocks until the job's agent is present, so a task started right after connecting is not
-// dropped by the relay (it only forwards Cmd while an agent is attached).
-func (tc *taskConn) waitAgent() error {
-	if err := tc.c.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		return err
-	}
-	defer tc.c.SetReadDeadline(time.Time{})
-	for {
-		_, msg, err := tc.c.ReadMessage()
-		if err != nil {
-			return err
-		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) == nil && f.GetState() != nil && f.GetState().Runner {
+		ctx, cancel := contextWithTimeout(d)
+		err := c.Ping(ctx)
+		cancel()
+		if err == nil {
 			return nil
 		}
-	}
-}
-
-// follow prints a task's output as it grows, then returns when the task is no longer running.
-func (tc *taskConn) follow(id string) (*pb.TaskInfo, error) {
-	printed := int64(0)
-	for {
-		ti, err := tc.getSince(id, printed)
-		if err != nil {
-			return nil, err
+		if time.Now().After(deadline) {
+			return err
 		}
-		if ti.Output != "" {
-			fmt.Print(ti.Output)
-			printed += int64(len(ti.Output))
-		}
-		if ti.State != "running" {
-			return ti, nil
-		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
 	}
 }
 
 func newTaskID() string { return "t" + strconv.FormatInt(time.Now().UnixNano(), 36) }
 
-// ---- `run`: start a task and return immediately -----------------------------------------
+// ---- `run`: start a job and return immediately -----------------------------------------
 
 func cmdRun(cfg *config.Config, args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	server := fs.String("server", "", "server base (overrides config)")
 	job := fs.String("job", "", "jobname")
 	line := fs.String("line", "", "the shell line to run")
+	lang := fs.String("lang", "", "run a SCRIPT in this language (python3, node, bash, ...) instead")
+	file := fs.String("file", "", "read the script from this file (with --lang)")
 	cwd := fs.String("cwd", "", "optional working directory")
-	wait := fs.Bool("wait", false, "follow the output until the task finishes")
+	wait := fs.Bool("wait", false, "follow the output until the job finishes")
+	var env stringSlice
+	fs.Var(&env, "env", "extra environment K=V (repeatable)")
 	fs.Parse(args)
 
 	srv := pick(*server, cfg.Server)
 	require("server", srv)
 	require("job (--job)", *job)
-	require("line (--line)", *line)
 
-	tc, err := dialTask(srv, *job)
+	req := &agentkitpb.ExecRequest{Cwd: *cwd, Env: env}
+	if *lang != "" {
+		src, err := scriptSource(*file, *line)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		req.Script, req.Lang = src, *lang
+	} else {
+		require("line (--line)", *line)
+		req.Shell = *line
+	}
+
+	c, conn, err := dialAgentkit(cfg, srv, *job)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
 	}
-	defer tc.Close()
-	id := newTaskID()
-	ack, err := tc.start(id, *line, *cwd)
+	defer conn.Close()
+	defer c.Close()
+	if err := waitAgent(c, 30*time.Second); err != nil {
+		fmt.Fprintln(os.Stderr, "no agent in job:", err)
+		os.Exit(1)
+	}
+
+	ctx, cancel := contextWithTimeout(30 * time.Second)
+	id, err := c.StartOpts(ctx, req)
+	cancel()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "start:", err)
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "task %s started (pid %d)\n", ack.Id, ack.Pid)
-	fmt.Println(ack.Id) // stdout = the task id, so `id=$(ghactrl-cli run ...)` works
+	fmt.Fprintf(os.Stderr, "job %s started\n", id)
+	fmt.Println(id) // stdout = the job id, so `id=$(ghactrl-cli run ...)` works
 	if !*wait {
 		return
 	}
-	ti, err := tc.follow(id)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "follow:", err)
-		os.Exit(1)
-	}
-	os.Exit(int(ti.Exit))
+	exit := followJob(c, id)
+	os.Exit(exit)
 }
 
 // ---- `task`: list / get / kill / logs ---------------------------------------------------
@@ -224,68 +122,83 @@ func cmdTask(cfg *config.Config, args []string) {
 	fs := flag.NewFlagSet("task "+sub, flag.ExitOnError)
 	server := fs.String("server", "", "server base (overrides config)")
 	job := fs.String("job", "", "jobname")
-	id := fs.String("id", "", "task id")
+	id := fs.String("id", "", "job id")
 	fs.Parse(args[1:])
 
 	srv := pick(*server, cfg.Server)
 	require("server", srv)
 	require("job (--job)", *job)
 
-	tc, err := dialTask(srv, *job)
+	c, conn, err := dialAgentkit(cfg, srv, *job)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
 	}
-	defer tc.Close()
+	defer conn.Close()
+	defer c.Close()
 
 	switch sub {
 	case "ls":
-		tis, err := tc.list()
+		ctx, cancel := contextWithTimeout(15 * time.Second)
+		jobs, err := c.Jobs(ctx)
+		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "list:", err)
 			os.Exit(1)
 		}
-		if len(tis) == 0 {
-			fmt.Fprintln(os.Stderr, "no tasks")
+		if len(jobs) == 0 {
+			fmt.Fprintln(os.Stderr, "no jobs")
 			return
 		}
-		for _, ti := range tis {
-			fmt.Printf("%-14s %-8s exit=%-4d pid=%-7d %s\n", ti.Id, ti.State, ti.Exit, ti.Pid, firstLine(ti.Line))
+		for _, j := range jobs {
+			fmt.Printf("%-12s %-8s exit=%-4d pid=%-7d %s\n", j.JobId, j.State, j.Exit, j.Pid, firstLine(j.Command))
 		}
 	case "get":
 		require("id (--id)", *id)
-		ti, err := tc.get(*id)
+		ctx, cancel := contextWithTimeout(15 * time.Second)
+		j, err := c.Job(ctx, *id, 0, false)
+		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "get:", err)
 			os.Exit(1)
 		}
-		printTaskInfo(ti)
+		printJob(j)
 	case "logs":
 		require("id (--id)", *id)
-		ti, err := tc.follow(*id)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "logs:", err)
-			os.Exit(1)
-		}
-		os.Exit(int(ti.Exit))
+		os.Exit(followJob(c, *id))
 	case "kill":
 		require("id (--id)", *id)
-		ti, err := tc.kill(*id)
+		ctx, cancel := contextWithTimeout(15 * time.Second)
+		err := c.Kill(ctx, *id)
+		cancel()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "kill:", err)
 			os.Exit(1)
 		}
-		fmt.Fprintf(os.Stderr, "task %s %s\n", ti.Id, ti.State)
+		fmt.Fprintf(os.Stderr, "job %s killed\n", *id)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown task subcommand %q\n", sub)
 		os.Exit(2)
 	}
 }
 
-func printTaskInfo(ti *pb.TaskInfo) {
+// followJob tails a job's output to stdout and returns its exit code.
+func followJob(c *client.Client, id string) int {
+	ctx, cancel := contextWithCancel()
+	defer cancel()
+	j, err := c.Follow(ctx, id, func(s string) { fmt.Print(s) })
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "follow:", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "[exit %d]\n", j.Exit)
+	return int(j.Exit)
+}
+
+func printJob(j *agentkitpb.JobInfo) {
 	fmt.Fprintf(os.Stderr, "id=%s state=%s exit=%d pid=%d bytes=%d truncated=%v\n",
-		ti.Id, ti.State, ti.Exit, ti.Pid, ti.OutputBytes, ti.Truncated)
-	fmt.Print(ti.Output)
+		j.JobId, j.State, j.Exit, j.Pid, j.OutputBytes, j.Truncated)
+	fmt.Print(j.Output)
 }
 
 func firstLine(s string) string {
@@ -295,4 +208,36 @@ func firstLine(s string) string {
 		}
 	}
 	return s
+}
+
+func scriptSource(file, inline string) (string, error) {
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+	if inline == "" {
+		return "", fmt.Errorf("--lang needs --line or --file")
+	}
+	return inline, nil
+}
+
+// ---- small shared helpers -----------------------------------------------------------------
+
+func operatorHeader() http.Header {
+	h := http.Header{}
+	if k := operatorKey(); k != "" {
+		h.Set("Authorization", "Bearer "+k)
+	}
+	return h
+}
+
+func contextWithTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
+func contextWithCancel() (context.Context, context.CancelFunc) {
+	return context.WithCancel(context.Background())
 }

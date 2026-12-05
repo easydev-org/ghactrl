@@ -72,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.6
+          release: v0.0.7
           proxy-target: ${{ inputs.proxy-target }}
       - run: sleep 3600        # keep the job open while you work; otherwise it ends and the agent stops
 ```
@@ -140,9 +140,13 @@ ghactrl-cli operator --job myjob                          # interactive
 This is the whole point: the operator drives the agent **regardless of the runner's OS or CPU** — Windows,
 macOS (Apple Silicon or Intel) and Linux agents all dial the same server and are driven the same way.
 
-#### Commands are tasks (native async)
+#### Commands are jobs (native async) — the control channel is agentkit
 
-Every line is started as a **task**: the agent replies at once with a task id, runs it in its own
+The runner agent **is** an [agentkit](https://github.com/easydev-org/agentkit) server, and the relay
+on this channel is a **dumb byte pump**: the CLI talks to the agent end-to-end, so every agentkit op
+(jobs, files, scripts, env, interfaces) works with no relay change.
+
+Every line is started as a **job**: the agent replies at once with a job id, runs it in its own
 process group, writes its output to a file, and you can read/stop it by id — while it runs or after.
 So a long command, or a `nohup … &` background job, never blocks you and never blocks another command.
 
@@ -165,6 +169,10 @@ ghactrl-cli task kill --job myjob --id "$id"
 
 # start and wait in one call (what `operator --exec` does)
 ghactrl-cli run --job myjob --line "df -h" --wait
+
+# run a COMPLETE script (python/node/bash/...), not a shell line:
+ghactrl-cli run --job myjob --lang python3 --file ./check.py --wait
+ghactrl-cli run --job myjob --lang bash --line 'set -e; echo hi' --env TOKEN=abc --wait
 ```
 
 `operator --exec` is just sugar for `run --wait`, and interactive `operator` starts one task per line

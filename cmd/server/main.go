@@ -1,20 +1,30 @@
-// Command ghactrl-server is the relay. ONE WebSocket per job carries BOTH the control channel (operator
-// sends Cmd, agent answers Out; operator sends SetProxy, agent answers ProxyAck) AND the proxy channel
-// (public HTTP to <jobname>.<domain> arrives as an Http frame, the agent answers HttpResp).
+// Command ghactrl-server is the relay. It has TWO jobs, deliberately separate:
 //
-// = THE MODEL ==========================================================================
+//  1. CONTROL: a DUMB byte pump. An agent and an operator each open a WebSocket for the same jobname
+//     and the relay forwards every binary message from one to the other VERBATIM, both ways. It never
+//     parses or injects a control frame: the control protocol is agentkit's, spoken END-TO-END by the
+//     client (operator) and the server (agent). So the relay cannot fall out of sync with the
+//     protocol, and a new op (file*, script, env, ...) needs NO relay change.
+//
+//  2. PROXY: a relay-side HTTP bridge. A public request to <jobname>.<domain> is answered by a service
+//     inside the runner. The relay forwards it down a SEPARATE `role=proxy` WebSocket as one Http
+//     frame and waits for the matching HttpResp — because the relay terminates the public TLS/HTTP and
+//     must speak HTTP to the agent's service on the caller's behalf.
+//
+// = THE IDENTITY/ADMISSION SURFACE =====================================================
 //
 //	/register   a display USER {name, email, avatar}. No auth in phase one.
 //	/secret     for one DISPATCH: {jobname, user} -> a one-time SECRET (~10 min, single use). The
 //	            jobname must be unused: a repeat is refused (must pick another).
 //	/info       -> {addr}: the public wss:// a runner should dial.
-//	/ws?role=runner&jobname=J&secret=S          the agent. Secret-auth. Uses the jobname as its session.
-//	/ws?role=operator&jobname=J  + Bearer key    the operator. Fixed CLI key. Drives that jobname.
+//	/ident      -> {who, email, avatar}: the identity registered for a jobname's dispatch.
+//	/ws?role=runner&jobname=J&secret=S          the agent (control). Secret-auth.
+//	/ws?role=operator&jobname=J  + Bearer key    the operator (control). Fixed CLI key. Byte-pumped.
+//	/ws?role=proxy&jobname=J&secret=S            the agent's HTTP bridge for <jobname>.<domain>.
 //
-// The SECRET is put into the workflow dispatch inputs (PUBLIC on the run page), so: it is single-use
+// The SECRET is put into the workflow dispatch inputs (PUBLIC on the run page), so it is single-use
 // (the first agent consumes it), short-lived, and carries no authority beyond "be the agent for this
-// jobname". Best-effort guarantee that the real CI consumes it first (a tiny race window is accepted -
-// phase one has no OIDC).
+// jobname". A tiny race window is accepted - phase one has no OIDC.
 package main
 
 import (
@@ -46,18 +56,20 @@ type user struct{ Name, Email, Avatar string }
 type secretState struct {
 	user     string
 	expires  time.Time
-	consumed string // the instance id of the agent that consumed it ("" = not yet). Same inst may reconnect.
+	consumed string // the agent instance that consumed it ("" = not yet). The same inst may reconnect.
 }
 
 type store struct {
 	mu      sync.Mutex
 	users   map[string]user // name -> user
 	secrets map[string]*secretState
-	jobs    map[string]bool // jobnames that have been dispatched (uniqueness)
+	jobs    map[string]bool   // jobnames that have been dispatched (uniqueness)
+	jobUser map[string]string // jobname -> the registered display name (for /ident)
 }
 
 func newStore() *store {
-	return &store{users: map[string]user{}, secrets: map[string]*secretState{}, jobs: map[string]bool{}}
+	return &store{users: map[string]user{}, secrets: map[string]*secretState{},
+		jobs: map[string]bool{}, jobUser: map[string]string{}}
 }
 
 func randHex(n int) string {
@@ -76,22 +88,23 @@ func (st *store) register(name, email, avatar string) user {
 	return u
 }
 
-// newSecret reserves the jobname and mints a one-time secret. Returns "" if the jobname is taken.
+// newSecret reserves the jobname and mints a one-time secret. ok is false if the jobname is taken.
 func (st *store) newSecret(jobname, username string, ttl time.Duration) (secret string, exp time.Time, ok bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.jobs[jobname] {
-		return "", time.Time{}, false // jobname already dispatched
+		return "", time.Time{}, false
 	}
 	st.jobs[jobname] = true
+	st.jobUser[jobname] = username
 	secret = randHex(24)
 	exp = time.Now().Add(ttl)
 	st.secrets[secret] = &secretState{user: username, expires: exp}
 	return secret, exp, true
 }
 
-// consume checks a secret for a runner. inst identifies the agent: the first one consumes, the same one
-// may reconnect, a different one is refused.
+// consume checks a secret for a runner or proxy. The first agent consumes it; the same inst may
+// reconnect; a different agent is refused.
 func (st *store) consume(secret, inst string) (username string, ok bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -104,12 +117,27 @@ func (st *store) consume(secret, inst string) (username string, ok bool) {
 		return s.user, true
 	}
 	if s.consumed == inst {
-		return s.user, true // same agent reconnecting
+		return s.user, true
 	}
-	return "", false // a different agent: this secret is spent
+	return "", false
 }
 
-// ---- websocket --------------------------------------------------------------------------
+func (st *store) identityFor(jobname string) (user, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	name, ok := st.jobUser[jobname]
+	if !ok {
+		return user{}, false
+	}
+	u, ok := st.users[name]
+	return u, ok
+}
+
+// ---- websocket plumbing -----------------------------------------------------------------
+//
+// peer is one WebSocket with a single writer goroutine, so the two directions never interleave a
+// partial write on the socket. enqueue never blocks: a slow peer that fills its buffer is dropped
+// rather than allowed to stall the pump (the safe failure for a control channel).
 
 type peer struct {
 	conn *websocket.Conn
@@ -155,27 +183,21 @@ func (p *peer) sendFrame(f *pb.Frame) {
 	}
 }
 
-// job is one jobname's session: at most one agent and one operator, plus in-flight proxy requests.
+// job is one jobname's session: at most one agent, one operator (control) and one proxy bridge, plus
+// in-flight proxy requests.
 type job struct {
 	mu       sync.Mutex
-	agent    *peer
+	agent    *peer // control channel to the agent
 	agentID  string
-	operator *peer
+	operator *peer // control channel to the operator
+	proxy    *peer // the agent's HTTP bridge
+	proxyAck map[string]chan *pb.ProxyAck
 	who      string
 	email    string
 	avatar   string
 	pending  map[string]chan *pb.HttpResp
 }
 
-func (j *job) notifyState() {
-	j.mu.Lock()
-	op, has, who, email, avatar := j.operator, j.agent != nil, j.who, j.email, j.avatar
-	j.mu.Unlock()
-	if op != nil {
-		op.sendFrame(&pb.Frame{Payload: &pb.Frame_State{State: &pb.State{
-			Runner: has, Who: who, Email: email, Avatar: avatar}}})
-	}
-}
 func (j *job) deliver(id string, r *pb.HttpResp) {
 	j.mu.Lock()
 	ch := j.pending[id]
@@ -190,8 +212,8 @@ func (j *job) deliver(id string, r *pb.HttpResp) {
 
 type relay struct {
 	st       *store
-	opKey    string // fixed CLI key (env GHACTRL_OPERATOR_KEY)
-	addr     string // public wss:// URL (env GHACTRL_ADDR)
+	opKey    string
+	addr     string
 	ttl      time.Duration
 	mu       sync.Mutex
 	jobs     map[string]*job
@@ -231,7 +253,7 @@ func (r *relay) job(name string) *job {
 	defer r.mu.Unlock()
 	j := r.jobs[name]
 	if j == nil {
-		j = &job{pending: map[string]chan *pb.HttpResp{}}
+		j = &job{pending: map[string]chan *pb.HttpResp{}, proxyAck: map[string]chan *pb.ProxyAck{}}
 		r.jobs[name] = j
 	}
 	return j
@@ -266,17 +288,11 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "jobname is required", http.StatusBadRequest)
 		return
 	}
-
-	ip := req.Header.Get("CF-Connecting-IP")
-	if ip == "" {
-		host, _, _ := net.SplitHostPort(req.RemoteAddr)
-		ip = host
-	}
+	ip := clientIP(req)
 	if reason := r.admit(ip); reason != "" {
 		http.Error(w, reason, http.StatusTooManyRequests)
 		return
 	}
-
 	switch role {
 	case "runner":
 		inst := req.URL.Query().Get("inst")
@@ -287,6 +303,23 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		r.serveAgent(w, req, name, inst, username, ip)
+	case "proxy":
+		// Two callers share this role:
+		//   - the AGENT's HTTP bridge, authenticated by its one-time secret (the same process);
+		//   - an OPERATOR changing the proxy target at runtime, authenticated by the operator key.
+		// The relay knows SetProxy/ProxyAck here because it owns the public HTTP side; the agentkit
+		// control channel stays a pure byte pump.
+		if r.opAuthorized(req) {
+			r.serveProxyOperator(w, req, name, ip)
+			return
+		}
+		inst := req.URL.Query().Get("inst")
+		if _, ok := r.st.consume(req.URL.Query().Get("secret"), inst); !ok {
+			r.release(ip)
+			http.Error(w, "bad, expired, or already-used secret", http.StatusUnauthorized)
+			return
+		}
+		r.serveProxy(w, req, name, ip)
 	case "operator":
 		if !r.opAuthorized(req) {
 			r.release(ip)
@@ -296,10 +329,12 @@ func (r *relay) handleWS(w http.ResponseWriter, req *http.Request) {
 		r.serveOperator(w, req, name, ip)
 	default:
 		r.release(ip)
-		http.Error(w, "role must be runner or operator", http.StatusBadRequest)
+		http.Error(w, "role must be runner, operator or proxy", http.StatusBadRequest)
 	}
 }
 
+// serveAgent attaches the runner's control WebSocket to its job and pumps messages BOTH ways. It does
+// NOT parse or inject: the payload is agentkit's, spoken end-to-end by the operator.
 func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst, username, ip string) {
 	conn, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {
@@ -308,6 +343,7 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 		return
 	}
 	defer r.release(ip)
+
 	p := &peer{conn: conn, send: make(chan []byte, 256)}
 	go p.writePump()
 
@@ -315,8 +351,6 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 	j.mu.Lock()
 	if j.agent != nil && (inst == "" || j.agentID != inst) {
 		j.mu.Unlock()
-		p.sendFrame(&pb.Frame{Payload: &pb.Frame_Refused{Refused: &pb.Refused{Reason: "jobname already has an agent"}}})
-		time.Sleep(300 * time.Millisecond)
 		p.close()
 		return
 	}
@@ -325,35 +359,19 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 	}
 	j.agent, j.agentID = p, inst
 	j.mu.Unlock()
-	r.mu.Lock()
-	u := r.st.users[username]
-	r.mu.Unlock() // register happens under st.mu; read here for display
-	j.mu.Lock()
-	j.who, j.email, j.avatar = u.Name, u.Email, u.Avatar
-	j.mu.Unlock()
-	log.Printf("agent joined job %q (user %q)", name, username)
-	p.sendFrame(&pb.Frame{Payload: &pb.Frame_Attached{Attached: &pb.Attached{Role: "runner", Name: u.Name, Email: u.Email, Avatar: u.Avatar}}})
-	j.notifyState()
+	log.Printf("agent control joined job %q (user %q)", name, username)
 
 	defer func() {
 		j.mu.Lock()
 		if j.agent == p {
 			j.agent = nil
 			j.agentID = ""
-			j.who = ""
-			j.email = ""
-			j.avatar = ""
 		}
-		empty := j.agent == nil && j.operator == nil
+		empty := j.agent == nil && j.operator == nil && j.proxy == nil
 		j.mu.Unlock()
 		p.close()
-		j.notifyState()
-		r.mu.Lock()
-		if empty && r.jobs[name] == j {
-			delete(r.jobs, name)
-		}
-		r.mu.Unlock()
-		log.Printf("agent left job %q", name)
+		r.dropJobIfEmpty(name, j, empty)
+		log.Printf("agent control left job %q", name)
 	}()
 
 	for {
@@ -361,25 +379,17 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 		if err != nil {
 			return
 		}
-		var f pb.Frame
-		if proto.Unmarshal(msg, &f) != nil {
-			continue
-		}
-		switch {
-		case f.GetHttpresp() != nil:
-			j.deliver(f.GetHttpresp().Id, f.GetHttpresp())
-		default:
-			// control reply (Out/ProxyAck/Ping) -> forward to the operator
-			j.mu.Lock()
-			op := j.operator
-			j.mu.Unlock()
-			if op != nil {
-				op.enqueue(msg)
-			}
+		// VERBATIM: forward the agent's control bytes to the operator untouched.
+		j.mu.Lock()
+		op := j.operator
+		j.mu.Unlock()
+		if op != nil {
+			op.enqueue(msg)
 		}
 	}
 }
 
+// serveOperator attaches the operator's control WebSocket and forwards its bytes to the agent VERBATIM.
 func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip string) {
 	conn, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {
@@ -388,6 +398,7 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 		return
 	}
 	defer r.release(ip)
+
 	p := &peer{conn: conn, send: make(chan []byte, 256)}
 	go p.writePump()
 
@@ -399,23 +410,16 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 	j.operator = p
 	j.mu.Unlock()
 	log.Printf("operator joined job %q", name)
-	p.sendFrame(&pb.Frame{Payload: &pb.Frame_Attached{Attached: &pb.Attached{Role: "operator"}}})
-	j.notifyState()
 
 	defer func() {
 		j.mu.Lock()
 		if j.operator == p {
 			j.operator = nil
 		}
-		empty := j.agent == nil && j.operator == nil
+		empty := j.agent == nil && j.operator == nil && j.proxy == nil
 		j.mu.Unlock()
 		p.close()
-		j.notifyState()
-		r.mu.Lock()
-		if empty && r.jobs[name] == j {
-			delete(r.jobs, name)
-		}
-		r.mu.Unlock()
+		r.dropJobIfEmpty(name, j, empty)
 		log.Printf("operator left job %q", name)
 	}()
 
@@ -424,7 +428,6 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 		if err != nil {
 			return
 		}
-		// forward control/setproxy frames to the agent
 		j.mu.Lock()
 		ag := j.agent
 		j.mu.Unlock()
@@ -434,27 +437,146 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 	}
 }
 
-// proxyHandler serves public HTTP for <jobname>.<domain>: tunnels it down that job's agent.
-func (r *relay) proxyHandler(w http.ResponseWriter, req *http.Request) {
-	name := req.URL.Query().Get("jobname")
-	if name == "" {
-		name = req.Header.Get("X-Jobname")
+// serveProxy attaches the agent's HTTP bridge: the relay sends Http frames and reads HttpResp frames.
+func (r *relay) serveProxy(w http.ResponseWriter, req *http.Request, name, ip string) {
+	conn, err := upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		r.release(ip)
+		log.Printf("upgrade proxy %q: %v", name, err)
+		return
 	}
-	if name == "" {
-		host := req.Host
-		if i := strings.IndexByte(host, '.'); i > 0 {
-			name = host[:i]
-		} else {
-			name = host
+	defer r.release(ip)
+
+	p := &peer{conn: conn, send: make(chan []byte, 256)}
+	go p.writePump()
+
+	j := r.job(name)
+	j.mu.Lock()
+	if j.proxy != nil {
+		j.proxy.close()
+	}
+	j.proxy = p
+	j.mu.Unlock()
+	log.Printf("agent proxy joined job %q", name)
+
+	defer func() {
+		j.mu.Lock()
+		if j.proxy == p {
+			j.proxy = nil
+		}
+		empty := j.agent == nil && j.operator == nil && j.proxy == nil
+		j.mu.Unlock()
+		p.close()
+		r.dropJobIfEmpty(name, j, empty)
+		log.Printf("agent proxy left job %q", name)
+	}()
+
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var f pb.Frame
+		if proto.Unmarshal(msg, &f) != nil {
+			continue
+		}
+		if resp := f.GetHttpresp(); resp != nil {
+			j.deliver(resp.Id, resp)
+			continue
+		}
+		if ack := f.GetAck(); ack != nil {
+			j.mu.Lock()
+			for id, ch := range j.proxyAck {
+				select {
+				case ch <- ack:
+				default:
+				}
+				delete(j.proxyAck, id)
+			}
+			j.mu.Unlock()
 		}
 	}
+}
+
+// serveProxyOperator lets an operator change the live proxy target: its SetProxy frames are forwarded
+// to the agent's proxy bridge, and the bridge's ProxyAck is relayed back to this connection.
+func (r *relay) serveProxyOperator(w http.ResponseWriter, req *http.Request, name, ip string) {
+	conn, err := upgrader.Upgrade(w, req, nil)
+	if err != nil {
+		r.release(ip)
+		log.Printf("upgrade proxy-op %q: %v", name, err)
+		return
+	}
+	defer r.release(ip)
+	p := &peer{conn: conn, send: make(chan []byte, 16)}
+	go p.writePump()
+	defer p.close()
+
+	j := r.job(name)
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var f pb.Frame
+		if proto.Unmarshal(msg, &f) != nil {
+			continue
+		}
+		sp := f.GetSetproxy()
+		if sp == nil {
+			continue
+		}
+		j.mu.Lock()
+		ag := j.proxy
+		j.mu.Unlock()
+		if ag == nil {
+			p.sendFrame(&pb.Frame{Payload: &pb.Frame_Ack{Ack: &pb.ProxyAck{Error: "no proxy bridge for " + name}}})
+			continue
+		}
+		// Forward SetProxy to the bridge and wait for its ProxyAck (delivered via the bridge reader).
+		ch := make(chan *pb.ProxyAck, 1)
+		j.mu.Lock()
+		if j.proxyAck == nil {
+			j.proxyAck = map[string]chan *pb.ProxyAck{}
+		}
+		ackID := r.nextReqID()
+		j.proxyAck[ackID] = ch
+		j.mu.Unlock()
+		ag.sendFrame(&pb.Frame{Payload: &pb.Frame_Setproxy{Setproxy: &pb.SetProxy{Target: sp.Target}}})
+		select {
+		case ack := <-ch:
+			p.sendFrame(&pb.Frame{Payload: &pb.Frame_Ack{Ack: ack}})
+		case <-time.After(15 * time.Second):
+			p.sendFrame(&pb.Frame{Payload: &pb.Frame_Ack{Ack: &pb.ProxyAck{Error: "agent did not acknowledge"}}})
+		}
+		j.mu.Lock()
+		delete(j.proxyAck, ackID)
+		j.mu.Unlock()
+	}
+}
+
+func (r *relay) dropJobIfEmpty(name string, j *job, empty bool) {
+	if !empty {
+		return
+	}
+	r.mu.Lock()
+	if r.jobs[name] == j {
+		delete(r.jobs, name)
+	}
+	r.mu.Unlock()
+}
+
+// proxyHandler serves public HTTP for <jobname>.<domain>: it forwards the request down the job's proxy
+// bridge as one Http frame and returns the matching HttpResp.
+func (r *relay) proxyHandler(w http.ResponseWriter, req *http.Request) {
+	name := jobFromRequest(req)
 	r.mu.Lock()
 	j := r.jobs[name]
 	r.mu.Unlock()
 	var ag *peer
 	if j != nil {
 		j.mu.Lock()
-		ag = j.agent
+		ag = j.proxy
 		j.mu.Unlock()
 	}
 	if ag == nil {
@@ -495,6 +617,28 @@ func (r *relay) proxyHandler(w http.ResponseWriter, req *http.Request) {
 	j.mu.Lock()
 	delete(j.pending, id)
 	j.mu.Unlock()
+}
+
+func jobFromRequest(req *http.Request) string {
+	if n := req.URL.Query().Get("jobname"); n != "" {
+		return n
+	}
+	if n := req.Header.Get("X-Jobname"); n != "" {
+		return n
+	}
+	host := req.Host
+	if i := strings.IndexByte(host, '.'); i > 0 {
+		return host[:i]
+	}
+	return host
+}
+
+func clientIP(req *http.Request) string {
+	if ip := req.Header.Get("CF-Connecting-IP"); ip != "" {
+		return ip
+	}
+	host, _, _ := net.SplitHostPort(req.RemoteAddr)
+	return host
 }
 
 // ---- REST -------------------------------------------------------------------------------
@@ -549,7 +693,16 @@ func (r *relay) handleSecret(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, map[string]any{"secret": secret, "expires": exp.Unix()})
 }
 
-func (r *relay) handleInfo(w http.ResponseWriter, req *http.Request) {
+func (r *relay) handleIdent(w http.ResponseWriter, req *http.Request) {
+	u, ok := r.st.identityFor(req.URL.Query().Get("jobname"))
+	if !ok {
+		http.Error(w, "unknown jobname", http.StatusNotFound)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"who": u.Name, "email": u.Email, "avatar": u.Avatar})
+}
+
+func (r *relay) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, map[string]any{"addr": r.addr})
 }
 
@@ -571,7 +724,7 @@ func main() {
 	r := &relay{
 		st:       newStore(),
 		opKey:    os.Getenv("GHACTRL_OPERATOR_KEY"),
-		addr:     os.Getenv("GHACTRL_ADDR"), // e.g. wss://relay.example.com/ws
+		addr:     os.Getenv("GHACTRL_ADDR"),
 		ttl:      time.Duration(envInt("GHACTRL_SECRET_TTL_MIN", 10)) * time.Minute,
 		jobs:     map[string]*job{},
 		connIP:   map[string]int{},
@@ -589,6 +742,7 @@ func main() {
 	http.HandleFunc("/register", r.handleRegister)
 	http.HandleFunc("/secret", r.handleSecret)
 	http.HandleFunc("/info", r.handleInfo)
+	http.HandleFunc("/ident", r.handleIdent)
 	http.HandleFunc("/ws", r.handleWS)
 	http.HandleFunc("/", r.proxyHandler)
 	log.Fatal(http.ListenAndServe(*addr, nil))

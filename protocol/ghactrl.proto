@@ -1,164 +1,62 @@
-// ghactrl.proto - THE ONE definition of the wire, shared by all three binaries:
-// ghactrl-server (the relay), ghactrl-agent (in the runner) and ghactrl-cli (the operator).
+// ghactrl.proto — the RELAY's own messages, shared by the relay, the agent and the CLI.
 //
-// = TWO INTERFACES =====================================================================
+// The CONTROL channel (run a command, read output, move files, run a script, ...) is NOT defined here.
+// It is agentkit's protocol (github.com/easydev-org/agentkit/protocol), spoken END-TO-END by the CLI
+// client and the agent's agentkit server; the relay only pumps those bytes and never looks inside.
 //
-//  1. WebSocket frames: one binary message = one serialized Frame, both directions. The relay
-//     forwards a Frame's payload bytes WITHOUT re-encoding, so the shape below is what both peers
-//     agree on. ONE WebSocket carries BOTH the control (Cmd/Out/SetProxy) AND the proxy (Http/HttpResp).
-//  2. REST (HTTP JSON): /register, /secret, /info. See the identity section.
+// This file is only the two things the RELAY itself owns:
+//
+//  1. PROXY: the relay terminates public HTTP for <jobname>.<domain>, so it speaks HTTP down a
+//     dedicated `role=proxy` WebSocket: Http (relay -> agent bridge) and HttpResp (bridge -> relay).
+//     SetProxy/ProxyAck change the live target at runtime.
+//  2. LIFECYCLE: the few control frames the relay sends on its own (Refused when a jobname is taken,
+//     Attached to tell a runner its identity is adopted).
+//
+// It is protobuf over WebSocket binary frames: one message = one serialized Frame.
 syntax = "proto3";
 
 package ghactrl;
 
 option go_package = "github.com/easydev-org/ghactrl/protocol/gen;ghactrlpb";
 
-// ============================ the WebSocket frame =====================================
-
-// A control or proxy message. Exactly one of the payloads is set.
 message Frame {
   oneof payload {
-    Attached attached = 1;  // server -> peer: you are attached, as this role
-    State    state    = 2;  // server -> operator: runner presence + identity
-    Refused  refused  = 3;  // server -> runner: this jobname is taken; stop
-    Ready    ready    = 4;  // runner -> operator: agent is up (pid, cwd)
-    Cmd      cmd      = 5;  // operator -> runner: run this shell line
-    Out      out      = 6;  // runner -> operator: its stdout/stderr and exit
-    Http     http     = 7;  // server -> runner: a public HTTP request to forward to the target
-    HttpResp httpresp = 8;  // runner -> server: the response
-    Ping     ping     = 9;  // liveness (in addition to the WS-level ping/pong)
-    SetProxy setproxy = 10; // operator -> runner: (re)point the forwarded target at runtime
-    ProxyAck ack      = 11; // runner -> operator: the new target is in effect
+    Attached attached = 1; // relay -> peer: you are attached, as this role
+    Refused  refused  = 2; // relay -> runner: this jobname already has an agent; stop
 
-    // --- async tasks: a Cmd starts a TASK, identified by its id; the result is looked up by that id ---
-    TaskAck   taskack   = 12; // runner -> operator: the task started (id, pid); do not wait for it
-    TaskGet   taskget   = 13; // operator -> runner: report one task
-    TaskList  tasklist  = 14; // operator -> runner: report every task
-    TaskKill  taskkill  = 15; // operator -> runner: stop one task (and its process group)
-    TaskInfo  taskinfo  = 16; // runner -> operator: one task's state and output
-    TaskInfos taskinfos = 17; // runner -> operator: the reply to TaskList
+    Http     http     = 7;  // relay -> agent bridge: a public HTTP request to forward to the target
+    HttpResp httpresp = 8;  // agent bridge -> relay: the response
+    SetProxy setproxy = 10; // operator -> agent bridge: (re)point the forwarded target
+    ProxyAck ack      = 11; // agent bridge -> operator: the new target is in effect
   }
 }
 
 message Attached {
-  string role = 1;
-  // for an agent: the identity to adopt (set git user.name/email). Empty for an operator.
-  string name  = 2;
-  string email = 3;
-  string avatar = 4;
-}
-
-// State is what the operator sees for a job: is an agent here, and whose identity is it.
-message State {
-  bool   runner = 1;
-  string who    = 2; // the registered display name (also the git user.name)
-  string email  = 3; // the registered email (also the git user.email)
+  string role   = 1;
+  string name   = 2; // for an agent: the identity to adopt (git user.name/email)
+  string email  = 3;
   string avatar = 4;
 }
 
 message Refused { string reason = 1; }
 
-message Ready {
-  int64  pid     = 1;
-  string cwd     = 2;
-  string target  = 3; // the current proxy target, "" if none
-}
-
-message Cmd {
-  string id   = 1; // the task id: the caller chooses it, and every task frame references it
-  string line = 2; // the shell line
-  string cwd  = 3; // optional working directory
-}
-
-message Out {
-  string id     = 1;
-  string stdout = 2;
-  int32  exit   = 3;
-}
-
-// ---------------------------------------------------------------------------------------------
-// ASYNC TASKS. A Cmd starts a task and is acknowledged at once with TaskAck (not with its output).
-// The task runs on its own, writing output to a file; the operator reads that output by id with
-// TaskGet (or lists all with TaskList). A task lives on the agent for the life of the process, so
-// its result survives a reconnect. TaskInfo.State is "running", "done" or "killed".
-// ---------------------------------------------------------------------------------------------
-message TaskAck {
-  string id  = 1;
-  int64  pid = 2; // the shell's pid (0 if it never started)
-}
-
-message TaskGet {
-  string id    = 1;
-  int64  since = 2; // return output only from this byte offset (for cheap tailing); 0 = from the start
-}
-message TaskList {}
-message TaskKill { string id = 1; }
-
-message TaskInfo {
-  string id      = 1;
-  string line    = 2;
-  string state   = 3; // "running" | "done" | "killed"
-  int32  exit    = 4; // valid when state != "running"
-  string output  = 5; // everything captured so far (truncated if very large; see OutputBytes)
-  int64  output_bytes = 6; // the true byte length of the captured output
-  bool   truncated    = 7;
-  int64  started_unix = 8;
-  int64  pid     = 9;
-}
-
-message TaskInfos { repeated TaskInfo tasks = 1; }
-
 // Http and HttpResp carry the body as RAW BYTES (binary on the wire already, so bytes are exact).
 message Http {
-  string            id      = 1;
-  string            method  = 2;
-  string            path    = 3;
+  string              id      = 1;
+  string              method  = 2;
+  string              path    = 3;
   map<string, string> headers = 4;
-  bytes             body    = 5;
+  bytes               body    = 5;
 }
 
 message HttpResp {
-  string            id      = 1;
-  int32             status  = 2;
+  string              id      = 1;
+  int32               status  = 2;
   map<string, string> headers = 3;
-  bytes             body    = 4;
+  bytes               body    = 4;
 }
-
-message Ping { int64 at = 1; }
 
 // SetProxy / ProxyAck: the runtime switch. The operator points the job's public subdomain at a new
 // local target without redispatching; target "" means "stop publishing".
 message SetProxy { string target = 1; }
 message ProxyAck { string target = 1; string error = 2; }
-
-// ============================ identity (REST) =========================================
-
-// A USER is a display identity: a display name (used for git user.name), an email (git user.email),
-// and an avatar (display only). Phase one has NO authentication: anyone may register or reuse a name.
-message User {
-  string name = 1; // display name == git user.name
-  string email = 2; // == git user.email
-  string avatar = 3; // display only; any URL
-}
-
-message RegisterRequest {
-  string name = 1;
-  string email = 2;
-  string avatar = 3;
-}
-message RegisterResponse { User user = 1; }
-
-// A SECRET is one DISPATCH's one-time credential, bound to a jobname + user. TTL ~10 min, single use:
-// the first agent to connect consumes it; the SAME agent may reconnect; a DIFFERENT agent is refused.
-message SecretRequest {
-  string jobname = 1; // required; must be unused (the server refuses a repeat)
-  string user = 2; // the registered display name
-}
-message SecretResponse {
-  string secret = 1;
-  int64  expires = 2; // unix seconds
-}
-
-message InfoResponse {
-  string addr = 1; // the public wss:// URL a runner should dial, e.g. wss://relay.example.com/ws
-}

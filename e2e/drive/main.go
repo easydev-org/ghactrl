@@ -128,6 +128,17 @@ func run() error {
 	}
 	fmt.Println("  operator control OK")
 
+	// ---- a SCRIPT job (agentkit) and env, over the same control channel ----
+	cmd := exec.Command(cliBin, "run", "--server", base, "--job", job,
+		"--lang", "bash", "--line", `echo "script says $WHO"`, "--env", "WHO=e2e", "--wait")
+	cmd.Env = append(os.Environ(), "GHACTRL_OPERATOR_KEY="+opKey)
+	var sb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &sb, &sb
+	if err := cmd.Run(); err != nil || !strings.Contains(sb.String(), "script says e2e") {
+		return fmt.Errorf("script job: %v; out=%q", err, sb.String())
+	}
+	fmt.Println("  script job + env OK")
+
 	// ---- proxy ----
 	body, err := httpGet(base + "/?jobname=" + job)
 	if err != nil || !strings.Contains(body, "hello from the local service") {
