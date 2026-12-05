@@ -766,6 +766,10 @@ func (r *relay) probeDial(req *http.Request, job string) (*client.Client, *webso
 
 // /probe/jobs?jobname=J  ->  the list of jobs on that runner (metadata), read over the agent.
 func (rl *Relay) handleProbeJobs(w http.ResponseWriter, req *http.Request) {
+	if !rl.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
 	name := req.URL.Query().Get("jobname")
 	if name == "" {
 		http.Error(w, "jobname required", http.StatusBadRequest)
@@ -792,6 +796,10 @@ func (rl *Relay) handleProbeJobs(w http.ResponseWriter, req *http.Request) {
 // advancing since). This is the "see a running step live" API: the agent writes output to a file and
 // serves it by offset, so you read it WHILE the job runs - unlike GitHub Actions' step logs.
 func (rl *Relay) handleProbeJob(w http.ResponseWriter, req *http.Request) {
+	if !rl.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
 	name := req.URL.Query().Get("jobname")
 	id := req.URL.Query().Get("id")
 	since := int64(0)
@@ -822,6 +830,10 @@ func (rl *Relay) handleProbeJob(w http.ResponseWriter, req *http.Request) {
 // /probe/follow?jobname=J&id=I  ->  Server-Sent Events: streams a running job's new output as it grows,
 // then a final event with the exit code. `curl -N` it to watch a step live.
 func (rl *Relay) handleProbeFollow(w http.ResponseWriter, req *http.Request) {
+	if !rl.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
 	name, id := req.URL.Query().Get("jobname"), req.URL.Query().Get("id")
 	if name == "" || id == "" {
 		http.Error(w, "jobname and id required", http.StatusBadRequest)

@@ -79,7 +79,7 @@ func TestProbeWhileRunning(t *testing.T) {
 			State string `json:"state"`
 		} `json:"jobs"`
 	}
-	getJSON(base+"/probe/jobs?jobname="+job, &jl)
+	probeGet(t, base+"/probe/jobs?jobname="+job, &jl)
 	if len(jl.Jobs) == 0 || jl.Jobs[0].JobID != id {
 		t.Fatalf("probe jobs = %+v", jl)
 	}
@@ -88,7 +88,7 @@ func TestProbeWhileRunning(t *testing.T) {
 		State  string `json:"state"`
 		Output string `json:"output"`
 	}
-	getJSON(fmt.Sprintf("%s/probe/job?jobname=%s&id=%s&since=0", base, job, id), &ji)
+	probeGet(t, fmt.Sprintf("%s/probe/job?jobname=%s&id=%s&since=0", base, job, id), &ji)
 	if ji.Output == "" || ji.State == "" {
 		t.Fatalf("probe job = %+v", ji)
 	}
@@ -147,7 +147,9 @@ func TestProbeFollowStreams(t *testing.T) {
 	defer cl.Close()
 	id, _ := cl.Start(ctx, "echo ONE; sleep 1; echo TWO")
 
-	resp, err := http.Get(fmt.Sprintf("%s/probe/follow?jobname=%s&id=%s", base, job, id))
+	req, _ := http.NewRequest("GET", fmt.Sprintf("%s/probe/follow?jobname=%s&id=%s", base, job, id), nil)
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,4 +170,20 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func probeGet(t *testing.T, url string, out any) {
+	t.Helper()
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("probe %s -> %d: %s", url, resp.StatusCode, b)
+	}
+	json.NewDecoder(resp.Body).Decode(out)
 }
