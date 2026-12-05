@@ -46,7 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: start ghactrl-agent (foreground: this step is the console)
+      - name: start ghactrl-agent in the foreground (this step is the console)
         uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
