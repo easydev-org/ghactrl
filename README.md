@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: easydev-org/easyactions/control@main
+      - uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.1
           proxy-target: ${{ inputs.proxy-target }}
