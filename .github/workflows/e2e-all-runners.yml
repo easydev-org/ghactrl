@@ -19,17 +19,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04,  arch: amd64 }
+          - { os: ubuntu-24.04,     arch: amd64 }
           - { os: ubuntu-24.04-arm, arch: arm64 }
-          - { os: windows-2022,  arch: amd64 }
-          - { os: windows-11-arm, arch: arm64 }
-          - { os: macos-14,      arch: arm64, optional: true }
-          - { os: macos-13,      arch: amd64, optional: true }
+          - { os: windows-2022,     arch: amd64 }
+          - { os: windows-11-arm,   arch: arm64 }
+          - { os: macos-latest,     arch: arm64 }
+          - { os: macos-13,         arch: amd64 }
     runs-on: ${{ matrix.os }}
-    # macOS runners are not provisioned on this account ("configuration 'macos-14-arm64-us-default' is
-    # not supported"), so a macOS job cannot run here regardless of the code. It is marked optional so
-    # the matrix reflects reality. The darwin binaries are still built and verified as valid Mach-O.
-    continue-on-error: ${{ matrix.optional || false }}
     name: ${{ matrix.os }} (${{ matrix.arch }})
     steps:
       - uses: actions/checkout@v4
