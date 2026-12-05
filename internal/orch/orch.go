@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,16 @@ type Config struct {
 	Cloudflared     string // path to cloudflared ("" => "cloudflared")
 	ChildMaxRuntime int    // seconds each child self-exits after (0 => 300)
 	CollectDir      string // default dir to save collected files
+
+	// Mode picks where the public wss:// comes from:
+	//   "quick" (default) - embed a relay and expose it through a cloudflared QUICK TUNNEL (random
+	//                       domain, no account). Good for short tasks.
+	//   "relay"           - embed a relay but advertise a FIXED public address (PublicAddr) fronted by
+	//                       an existing proxy / named tunnel / dedicated relay. A stable address lets an
+	//                       agent reconnect to the SAME url after a drop, which long tasks need.
+	Mode       string
+	PublicAddr string // for Mode=="relay": the fixed wss://.../ws children dial (required)
+	RelayAddr  string // listen address for the embedded relay ("" => 127.0.0.1:<random>)
 }
 
 // Server is a running orchestration host: relay + tunnel + control API + child registry.
@@ -91,29 +102,64 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		cfg.CollectDir = "artifacts"
 	}
 
-	port := freePort()
+	// Bind the embedded relay. In relay mode a fixed -relay address lets an external proxy (Caddy, a
+	// named tunnel, ...) front it at a stable public URL; otherwise a random loopback port is used.
+	listen := cfg.RelayAddr
+	port := 0
+	if listen == "" {
+		port = freePort()
+		listen = fmt.Sprintf("127.0.0.1:%d", port)
+	} else {
+		_, pstr, _ := net.SplitHostPort(listen)
+		if p, err := strconv.Atoi(pstr); err == nil {
+			port = p
+		}
+	}
 	rl := relay.New(relay.Config{OperatorKey: cfg.OpKey})
-	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: rl.Handler()}
+	srv := &http.Server{Addr: listen, Handler: rl.Handler()}
 	go srv.ListenAndServe()
-	if err := waitHTTP(fmt.Sprintf("http://127.0.0.1:%d/healthz", port), 10*time.Second); err != nil {
+	health := fmt.Sprintf("http://%s/healthz", localhostOf(listen))
+	if err := waitHTTP(health, 10*time.Second); err != nil {
 		srv.Close()
-		return nil, fmt.Errorf("relay did not start: %w", err)
+		return nil, fmt.Errorf("relay did not start on %s: %w", listen, err)
 	}
+	base := fmt.Sprintf("http://%s", localhostOf(listen))
 
-	tunnel, stop, err := quickTunnelRetry(cfg.Cloudflared, port, 5, 10*time.Second)
-	if err != nil {
+	var (
+		wsURL string
+		stop  func()
+	)
+	switch cfg.Mode {
+	case "", "quick":
+		// Random public domain via a cloudflared quick tunnel. No account; suits short tasks.
+		tunnel, st, err := quickTunnelRetry(cfg.Cloudflared, port, 5, 10*time.Second)
+		if err != nil {
+			srv.Close()
+			return nil, fmt.Errorf("quick tunnel: %w", err)
+		}
+		stop = st
+		wsURL = strings.Replace(tunnel, "https://", "wss://", 1) + "/ws"
+	case "relay":
+		// Fixed public address fronted by an existing proxy / named tunnel / dedicated relay. The
+		// address does not change, so an agent that drops can reconnect to the SAME url - the property
+		// long tasks need. No tunnel is started here.
+		if cfg.PublicAddr == "" {
+			srv.Close()
+			return nil, fmt.Errorf("mode=relay needs PublicAddr (the fixed wss://.../ws children dial)")
+		}
+		wsURL = cfg.PublicAddr
+	default:
 		srv.Close()
-		return nil, fmt.Errorf("quick tunnel: %w", err)
+		return nil, fmt.Errorf("unknown Mode %q (want quick or relay)", cfg.Mode)
 	}
-	wsURL := strings.Replace(tunnel, "https://", "wss://", 1) + "/ws"
 	rl.SetAddr(wsURL)
 
 	s := &Server{
 		cfg: cfg, rl: rl, relayPort: port, tunnelURL: wsURL, stopCFD: stop,
-		base:     fmt.Sprintf("http://127.0.0.1:%d", port),
+		base:     base,
 		children: map[string]*Child{},
 	}
-	log.Printf("orch: relay %s, tunnel %s", s.base, wsURL)
+	log.Printf("orch: mode=%s relay %s, public %s", cfg.Mode, s.base, wsURL)
 	return s, nil
 }
 
@@ -565,6 +611,18 @@ func getJSON(url string, out any) error {
 		return fmt.Errorf("%s", resp.Status)
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// localhostOf maps a listen address like "0.0.0.0:8080" or ":8080" to a dialable loopback URL host.
+func localhostOf(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func freePort() int {

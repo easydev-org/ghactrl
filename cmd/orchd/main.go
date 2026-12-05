@@ -37,6 +37,10 @@ func main() {
 		childMax   = flag.Int("child-max-runtime", 300, "child self-exit seconds")
 		collectDir = flag.String("collect-dir", "artifacts", "where collected files go")
 		ctrlAddr   = flag.String("control", "127.0.0.1:0", "control API listen address")
+		mode       = flag.String("mode", "quick", "public address source: quick (cloudflared random domain) or relay (fixed -public)")
+		public     = flag.String("public", "", "for -mode relay: the fixed wss://.../ws children dial")
+		opKey      = flag.String("opkey", "", "relay operator key (default: random)")
+		relayAddr  = flag.String("relay", "", "embedded relay listen addr (relay mode: a fixed port a proxy fronts, e.g. 127.0.0.1:8080)")
 	)
 	flag.Parse()
 	if *repo == "" || *token == "" {
@@ -46,6 +50,7 @@ func main() {
 	srv, err := orch.Start(context.Background(), orch.Config{
 		Repo: *repo, Workflow: *workflow, Ref: *ref, Token: *token, User: *user,
 		Cloudflared: *cfd, ChildMaxRuntime: *childMax, CollectDir: *collectDir,
+		Mode: *mode, PublicAddr: *public, OpKey: *opKey, RelayAddr: *relayAddr,
 	})
 	if err != nil {
 		log.Fatalf("start: %v", err)
