@@ -81,46 +81,87 @@ jobs:
 
 ## Use
 
-Register an identity once:
+A **console** is a repository that carries ONE small workflow — `checkout` + the ghactrl action, nothing
+else. You copy that workflow into each repo you want to be drivable, dispatch it from the CLI, and drive
+the running job from your machine. It is a **dedicated console workflow**, not a step you drop into an
+existing job: the action runs the agent in the **foreground**, so that step *is* the console and blocks
+for as long as it is open.
+
+### 1. Register an identity (once)
 
 ```sh
 ghactrl-cli register
 ```
 
-**Add a console to a repository.** A console is a small dedicated workflow (checkout + the action) that
-you copy into each repo you want to drive. The CLI writes it for you:
+The name/email are a display label used for the job's `git user.name`/`user.email`.
+
+### 2. Add the console workflow to a repository
 
 ```sh
 cd /path/to/that/repo
-ghactrl-cli install-workflow          # writes .github/workflows/console.yml
-git add .github/workflows/console.yml && git commit -m "add ghactrl console" && git push
+ghactrl-cli install-workflow          # writes .github/workflows/console.yml (checkout + the action)
+git add .github/workflows/console.yml
+git commit -m "add ghactrl console"
+git push
 ```
 
-Then remember it as a named target (optionally with a default runner OS):
+That workflow declares three required dispatch inputs (`jobname`, `secret`, `server`) and two optional
+ones (`os`, `proxy-target`). It must stay exactly like that — see
+[`action/examples/console-one.yml`](action/examples/console-one.yml). The runner is chosen by the `os`
+input, so **one dispatch runs on exactly one runner** (not a matrix).
+
+### 3. Remember it as a target
 
 ```sh
 ghactrl-cli target add mysite --repo org/site --workflow console.yml --ref main
+# optionally pin a default runner for that target:
 ghactrl-cli target add mywin  --repo org/site --workflow console.yml --os windows-latest
 ```
 
-**Dispatch** (mints the secret and starts the workflow on ONE runner):
+### 4. Dispatch (one job, one runner)
 
 ```sh
-ghactrl-cli dispatch --target mysite --job myjob --user agent-A
+ghactrl-cli dispatch --target mysite --job myjob --user agent-A                 # os defaults
+ghactrl-cli dispatch --target mysite --job myjob --user agent-A --os macos-latest
+ghactrl-cli dispatch --target mysite --job myjob --user agent-A --input key=val  # extra inputs
 ```
 
-**Drive it** from your machine (works whatever the runner's OS):
+`dispatch` mints the one-time secret on the server, prints `job=… secret=… addr=… expires=…`, then calls
+GitHub to start the workflow. The `jobname` must be unused (a repeat is refused).
+
+### 5. Drive it from your machine
 
 ```sh
-ghactrl-cli operator --job myjob --exec "df -h; nproc"
+ghactrl-cli operator --job myjob --exec "uname -a"       # Linux/macOS
+ghactrl-cli operator --job myjob --exec "systeminfo"      # Windows (cmd syntax)
+ghactrl-cli operator --job myjob                          # interactive
 ```
 
-**Publish a service** running inside the job at `https://myjob.<your-visitor-domain>`:
+This is the whole point: the operator drives the agent **regardless of the runner's OS or CPU** — Windows,
+macOS (Apple Silicon or Intel) and Linux agents all dial the same server and are driven the same way.
+
+### 6. Publish a service running inside the job (optional)
 
 ```sh
-ghactrl-cli operator --job myjob --setproxy http://localhost:8080
-ghactrl-cli operator --job myjob --setproxy ""                    # stop
+ghactrl-cli operator --job myjob --setproxy http://localhost:8080   # -> https://myjob.<visitor-domain>
+ghactrl-cli operator --job myjob --setproxy ""                       # stop publishing
 ```
+
+---
+
+## Verified on every GitHub-hosted runner family
+
+The same action, downloaded and run natively, has been driven end-to-end from a local CLI on:
+
+| runner | arch | shell the agent uses |
+|---|---|---|
+| `ubuntu-latest` / `ubuntu-26.04-arm` | amd64 / arm64 | `bash -c` |
+| `windows-latest` / `windows-11-arm` | amd64 / arm64 | `cmd.exe /d /s /c` |
+| `macos-latest` / `macos-26-intel` | arm64 / amd64 | `bash -c` |
+
+Only the agent is platform-specific; its sole difference is the shell it runs an operator's line in.
+(`action.yml` maps `RUNNER_OS=macOS` to the `darwin` asset name, and runs the agent in the foreground so
+no `setsid` is needed.)
 
 ---
 
