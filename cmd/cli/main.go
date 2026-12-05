@@ -1,9 +1,10 @@
-// Command ghactrl-cli is the OPERATOR tool. It talks to the server as an operator (fixed key from
-// ~/.config/ghactrl/key or $GHACTRL_OPERATOR_KEY) and never holds a runner secret.
+// Command ghactrl-cli is the OPERATOR tool: register a display user, dispatch a job (minting a one-time
+// secret), drive the console, and switch the forwarded proxy target at runtime.
 //
-//	ghactrl-cli register --server URL --name agent-A --email a@x [--avatar URL]
-//	ghactrl-cli dispatch --server URL --job myjob --user agent-A --repo org/repo --workflow dev-console.yml
-//	ghactrl-cli operator  --server URL --job myjob [--exec "L"] [--setproxy http://localhost:8080]
+// SETTINGS COME FROM A CONFIG FILE, AND FLAGS OVERRIDE IT. ~/.config/ghactrl/config (TOML) holds the
+// server, the GitHub token, a default identity, and named targets. Any flag on a subcommand overrides
+// the file for that one run; a missing flag falls back to the file. The GitHub token MUST be in the file
+// (or a flag) - there is no implicit `gh` fallback.
 package main
 
 import (
@@ -12,15 +13,16 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/easydev-org/ghactrl/internal/config"
 	pb "github.com/easydev-org/ghactrl/protocol/gen"
 )
 
@@ -28,34 +30,52 @@ func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
+	cfg, _ := loadConfig() // ignore error here; commands that need fields validate them
 	switch os.Args[1] {
+	case "config":
+		cmdConfig(cfg, os.Args[2:])
+	case "target":
+		cmdTarget(cfg, os.Args[2:])
 	case "register":
-		cmdRegister(os.Args[2:])
+		cmdRegister(cfg, os.Args[2:])
 	case "dispatch":
-		cmdDispatch(os.Args[2:])
+		cmdDispatch(cfg, os.Args[2:])
 	case "operator":
-		cmdOperator(os.Args[2:])
+		cmdOperator(cfg, os.Args[2:])
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ghactrl-cli <register|dispatch|operator> ...")
+	fmt.Fprintln(os.Stderr, `usage: ghactrl-cli <command> [flags]
+
+  config set <key> <value>        set server | github_token | name | email
+  config show                     print the config (token masked)
+  target add <alias> --repo R --workflow W [--ref main]
+  target ls
+  register [--name N --email E --avatar U]
+  dispatch --job J [--user U] [--target T | --repo R --workflow W] [--server S] [--token T]
+  operator --job J [--exec L] [--setproxy TARGET] [--server S]
+
+Every flag overrides the config file (~/.config/ghactrl/config).`)
 	os.Exit(2)
 }
 
-// opKey is the fixed operator key: $GHACTRL_OPERATOR_KEY, else ~/.config/ghactrl/key.
-func opKey() string {
-	if k := os.Getenv("GHACTRL_OPERATOR_KEY"); k != "" {
-		return k
+// ---- settings resolution: flag > config ------------------------------------------------
+
+func pick(flagVal, cfgVal string) string {
+	if flagVal != "" {
+		return flagVal
 	}
-	if p, err := os.UserConfigDir(); err == nil {
-		if b, err := os.ReadFile(filepath.Join(p, "ghactrl", "key")); err == nil {
-			return strings.TrimSpace(string(b))
-		}
+	return cfgVal
+}
+
+func require(name, v string) {
+	if v == "" {
+		fmt.Fprintf(os.Stderr, "missing %s (set it in %s or pass the flag)\n", name, cfgPath())
+		os.Exit(2)
 	}
-	return ""
 }
 
 func httpBase(server string) string {
@@ -72,12 +92,10 @@ func wsPath(server string) string {
 }
 
 func doJSON(method, url, key string, in, out any) error {
-	var rdr *bytes.Reader
+	var rdr io.Reader = bytes.NewReader(nil)
 	if in != nil {
 		b, _ := json.Marshal(in)
 		rdr = bytes.NewReader(b)
-	} else {
-		rdr = bytes.NewReader(nil)
 	}
 	req, _ := http.NewRequest(method, url, rdr)
 	req.Header.Set("Content-Type", "application/json")
@@ -100,75 +118,96 @@ func doJSON(method, url, key string, in, out any) error {
 	return nil
 }
 
-func cmdRegister(args []string) {
+// ---- register ---------------------------------------------------------------------------
+
+func cmdRegister(cfg *config.Config, args []string) {
 	fs := flag.NewFlagSet("register", flag.ExitOnError)
-	server := fs.String("server", "", "server base (https://host or wss://host/ws)")
-	name := fs.String("name", "", "display name (git user.name)")
-	email := fs.String("email", "", "email (git user.email)")
+	server := fs.String("server", "", "server base (overrides config)")
+	name := fs.String("name", "", "display name / git user.name (overrides config)")
+	email := fs.String("email", "", "email / git user.email (overrides config)")
 	avatar := fs.String("avatar", "", "avatar URL (display only)")
 	fs.Parse(args)
-	if *server == "" || *name == "" || *email == "" {
-		fmt.Fprintln(os.Stderr, "register needs --server --name --email")
-		os.Exit(2)
-	}
+	srv := pick(*server, cfg.Server)
+	n := pick(*name, cfg.Name)
+	e := pick(*email, cfg.Email)
+	require("server", srv)
+	require("name", n)
+	require("email", e)
 	var out struct {
 		User pb.User `json:"user"`
 	}
-	if err := doJSON("POST", httpBase(*server)+"/register", "",
-		map[string]string{"name": *name, "email": *email, "avatar": *avatar}, &out); err != nil {
+	if err := doJSON("POST", httpBase(srv)+"/register", "",
+		map[string]string{"name": n, "email": e, "avatar": *avatar}, &out); err != nil {
 		fmt.Fprintln(os.Stderr, "register:", err)
 		os.Exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "registered %s <%s>\n", out.User.Name, out.User.Email)
 }
 
-func cmdDispatch(args []string) {
+// ---- dispatch ---------------------------------------------------------------------------
+
+func cmdDispatch(cfg *config.Config, args []string) {
 	fs := flag.NewFlagSet("dispatch", flag.ExitOnError)
-	server := fs.String("server", "", "server base")
-	job := fs.String("job", "", "jobname (required, must be unique; also the subdomain)")
+	server := fs.String("server", "", "server base (overrides config)")
+	job := fs.String("job", "", "jobname (required, unique; also the subdomain)")
 	user := fs.String("user", "", "registered display name")
-	repo := fs.String("repo", "", "org/repo")
-	workflow := fs.String("workflow", "", "workflow file, e.g. dev-console.yml")
-	ref := fs.String("ref", "main", "git ref")
-	token := fs.String("token", os.Getenv("GH_TOKEN"), "GitHub token with actions:write")
+	targetName := fs.String("target", "", "a saved target alias")
+	repo := fs.String("repo", "", "org/repo (overrides target)")
+	workflow := fs.String("workflow", "", "workflow file (overrides target)")
+	ref := fs.String("ref", "", "git ref (overrides target)")
+	token := fs.String("token", "", "GitHub token (overrides config)")
 	fs.Parse(args)
-	if *server == "" || *job == "" || *user == "" || *repo == "" || *workflow == "" {
-		fmt.Fprintln(os.Stderr, "dispatch needs --server --job --user --repo --workflow")
-		os.Exit(2)
+
+	srv := pick(*server, cfg.Server)
+	tok := pick(*token, cfg.GitHubToken)
+	rp, wf, rf := *repo, *workflow, *ref
+	if *targetName != "" {
+		t, ok := cfg.Targets[*targetName]
+		if !ok {
+			fmt.Fprintf(os.Stderr, "no such target %q\n", *targetName)
+			os.Exit(2)
+		}
+		rp, wf, rf = pick(*repo, t.Repo), pick(*workflow, t.Workflow), pick(*ref, t.Ref)
 	}
-	// 1) ask the server for a one-time secret bound to (jobname,user). A taken jobname is a 409 here.
+	if rf == "" {
+		rf = "main"
+	}
+	require("server", srv)
+	require("github token", tok)
+	require("job (--job)", *job)
+	require("user (--user)", *user)
+	require("repo (--repo or --target)", rp)
+	require("workflow (--workflow or --target)", wf)
+
 	var sec struct {
 		Secret  string `json:"secret"`
 		Expires int64  `json:"expires"`
 	}
-	if err := doJSON("POST", httpBase(*server)+"/secret", opKey(),
+	if err := doJSON("POST", httpBase(srv)+"/secret", operatorKey(),
 		map[string]string{"jobname": *job, "user": *user}, &sec); err != nil {
 		fmt.Fprintln(os.Stderr, "secret:", err)
 		os.Exit(1)
 	}
-	// 2) ask the server for the public address a runner should dial
 	var info struct {
 		Addr string `json:"addr"`
 	}
-	if err := doJSON("GET", httpBase(*server)+"/info", "", nil, &info); err != nil {
+	if err := doJSON("GET", httpBase(srv)+"/info", "", nil, &info); err != nil {
 		fmt.Fprintln(os.Stderr, "info:", err)
 		os.Exit(1)
 	}
 	if info.Addr == "" {
-		fmt.Fprintln(os.Stderr, "server returned an empty addr; set GHACTRL_ADDR on the server")
+		fmt.Fprintln(os.Stderr, "server /info returned an empty addr; set GHACTRL_ADDR on the server")
 		os.Exit(1)
 	}
-	// print what is needed BEFORE dispatch, so a GitHub failure does not lose it
 	fmt.Printf("job=%s\nsecret=%s\naddr=%s\nexpires=%d\n", *job, sec.Secret, info.Addr, sec.Expires)
 
-	// 3) dispatch the workflow with (name, secret, server)
 	body, _ := json.Marshal(map[string]any{
-		"ref":    *ref,
+		"ref":    rf,
 		"inputs": map[string]string{"jobname": *job, "secret": sec.Secret, "server": info.Addr},
 	})
-	u := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", *repo, *workflow)
+	u := fmt.Sprintf("https://api.github.com/repos/%s/actions/workflows/%s/dispatches", rp, wf)
 	req, _ := http.NewRequest("POST", u, bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+*token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -182,25 +221,17 @@ func cmdDispatch(args []string) {
 		fmt.Fprintf(os.Stderr, "dispatch HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(buf.String()))
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, "dispatched %s %s as job %q\n", *repo, *workflow, *job)
+	fmt.Fprintf(os.Stderr, "dispatched %s %s as job %q\n", rp, wf, *job)
 }
 
-func dialOperator(server, job string) (*websocket.Conn, error) {
-	u := fmt.Sprintf("%s?role=operator&jobname=%s", wsPath(server), job)
-	h := http.Header{}
-	if k := opKey(); k != "" {
-		h.Set("Authorization", "Bearer "+k)
-	}
-	c, _, err := websocket.DefaultDialer.Dial(u, h)
-	return c, err
-}
+// ---- operator ---------------------------------------------------------------------------
 
-func cmdOperator(args []string) {
+func cmdOperator(cfg *config.Config, args []string) {
 	fs := flag.NewFlagSet("operator", flag.ExitOnError)
-	server := fs.String("server", "", "server base")
+	server := fs.String("server", "", "server base (overrides config)")
 	job := fs.String("job", "", "jobname")
 	exec := fs.String("exec", "", "run one shell line and exit")
-	setproxy := fs.String("setproxy", "", "set the job's proxy target then exit (empty string clears)")
+	setproxy := fs.String("setproxy", "", "set the job's proxy target then exit (empty clears)")
 	fs.Parse(args)
 	doSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -208,11 +239,12 @@ func cmdOperator(args []string) {
 			doSet = true
 		}
 	})
-	if *server == "" || *job == "" {
-		fmt.Fprintln(os.Stderr, "operator needs --server --job")
-		os.Exit(2)
-	}
-	c, err := dialOperator(*server, *job)
+
+	srv := pick(*server, cfg.Server)
+	require("server", srv)
+	require("job (--job)", *job)
+
+	c, err := dialOperator(srv, *job)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "connect:", err)
 		os.Exit(1)
@@ -223,7 +255,6 @@ func cmdOperator(args []string) {
 	if doSet {
 		b, _ := proto.Marshal(&pb.Frame{Payload: &pb.Frame_Setproxy{Setproxy: &pb.SetProxy{Target: *setproxy}}})
 		c.WriteMessage(websocket.BinaryMessage, b)
-		// wait for the ack
 		for {
 			_, msg, err := c.ReadMessage()
 			if err != nil {
@@ -260,8 +291,7 @@ func cmdOperator(args []string) {
 			}
 			switch {
 			case f.GetState() != nil:
-				st := f.GetState()
-				if st.Runner {
+				if st := f.GetState(); st.Runner {
 					fmt.Fprintf(os.Stderr, "  [agent: %s <%s>]\n", st.Who, st.Email)
 				}
 			case f.GetOut() != nil:
@@ -271,7 +301,6 @@ func cmdOperator(args []string) {
 			}
 		}
 	}
-	// wait for an agent to be present
 	c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	for {
 		_, msg, err := c.ReadMessage()
@@ -300,4 +329,14 @@ func cmdOperator(args []string) {
 		sendCmd(sc.Text())
 		pumpOut()
 	}
+}
+
+func dialOperator(server, job string) (*websocket.Conn, error) {
+	u := fmt.Sprintf("%s?role=operator&jobname=%s", wsPath(server), job)
+	h := http.Header{}
+	if k := operatorKey(); k != "" {
+		h.Set("Authorization", "Bearer "+k)
+	}
+	c, _, err := websocket.DefaultDialer.Dial(u, h)
+	return c, err
 }
