@@ -172,11 +172,8 @@ func runQuiet(name string, args ...string) {
 }
 
 func runLine(line, cwd string) (string, int) {
-	shell := "bash"
-	if _, err := exec.LookPath("bash"); err != nil {
-		shell = "/bin/sh"
-	}
-	cmd := exec.Command(shell, "-c", line)
+	argv := shellCommand(line)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
