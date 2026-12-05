@@ -27,6 +27,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/easydev-org/agentkit/client"
+	agentkitpb "github.com/easydev-org/agentkit/protocol/gen"
 	"github.com/easydev-org/agentkit/ws"
 
 	"github.com/easydev-org/ghactrl/internal/relay"
@@ -249,6 +250,8 @@ type JobSpec struct {
 	Script string
 	Lang   string
 	Args   []string
+	Cwd    string   // working directory on the runner (relative to its root or absolute)
+	Env    []string // "K=V" extra environment for the job
 }
 
 // JobResult is the outcome of one job on a child (and any artifacts it declared).
@@ -284,12 +287,13 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 
-	var id string
+	req := &agentkitpb.ExecRequest{Cwd: spec.Cwd, Env: spec.Env, Args: spec.Args}
 	if spec.Script != "" {
-		id, err = cl.RunScript(runCtx, spec.Lang, spec.Script, spec.Args...)
+		req.Script, req.Lang = spec.Script, spec.Lang
 	} else {
-		id, err = cl.Start(runCtx, spec.Shell)
+		req.Shell = spec.Shell
 	}
+	id, err := cl.StartOpts(runCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -348,6 +352,47 @@ func (s *Server) pullArtifact(cl *client.Client, jobname, remote string) (*Artif
 		return nil, err
 	}
 	return &ArtifactInfo{Remote: remote, Local: local, Bytes: n, Sha256: sha256File(local)}, nil
+}
+
+// PutFile writes one file to the child (fast path for a single small file). For many files use PutTree.
+func (s *Server) PutFile(ctx context.Context, jobname, path string, data []byte, mode uint32) error {
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
+	defer cl.Close()
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	return cl.Write(wctx, path, data, mode)
+}
+
+// PutTree uploads a whole directory tree to the child: `files` maps a path (relative to the child's
+// root, or absolute) to its content. Parent directories are created by the agent on write. This is how
+// a Python orchestration sends a workspace - a run script plus compose.yaml, configs, data - instead of
+// only one script.
+func (s *Server) PutTree(ctx context.Context, jobname string, files map[string][]byte) error {
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
+	defer cl.Close()
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if err := cl.Ping(wctx); err != nil {
+		return fmt.Errorf("ping: %w", err)
+	}
+	for path, data := range files {
+		mode := uint32(0o644)
+		if strings.HasSuffix(path, ".sh") || strings.HasSuffix(path, ".py") {
+			mode = 0o755
+		}
+		if err := cl.Write(wctx, path, data, mode); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+	}
+	return nil
 }
 
 // Cancel cancels a child's GitHub run (releases the runner) and forgets it.
@@ -691,3 +736,6 @@ func randomKey() string {
 	}
 	return string(o)
 }
+
+// (test helper)
+func readFile(p string) ([]byte, error) { return os.ReadFile(p) }

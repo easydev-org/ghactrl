@@ -14,6 +14,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -112,6 +113,8 @@ func main() {
 			Script  string   `json:"script"`
 			Lang    string   `json:"lang"`
 			Args    []string `json:"args"`
+			Cwd     string   `json:"cwd"`
+			Env     []string `json:"env"`
 			Timeout int      `json:"timeout"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -124,12 +127,37 @@ func main() {
 		}
 		res, err := srv.Run(r.Context(), job, orch.JobSpec{
 			Shell: body.Shell, Script: body.Script, Lang: body.Lang, Args: body.Args,
+			Cwd: body.Cwd, Env: body.Env,
 		}, time.Duration(to)*time.Second)
 		if err != nil {
 			writeJSON(w, 200, map[string]any{"error": err.Error(), "result": res})
 			return
 		}
 		writeJSON(w, 200, res)
+	})
+	mux.HandleFunc("/put", func(w http.ResponseWriter, r *http.Request) {
+		job := r.URL.Query().Get("jobname")
+		var body struct {
+			Files map[string]string `json:"files"` // path -> base64 content
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json: "+err.Error(), 400)
+			return
+		}
+		files := map[string][]byte{}
+		for p, b64 := range body.Files {
+			data, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				http.Error(w, "bad base64 for "+p, 400)
+				return
+			}
+			files[p] = data
+		}
+		if err := srv.PutTree(r.Context(), job, files); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"written": len(files)})
 	})
 	mux.HandleFunc("/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if err := srv.Cancel(r.URL.Query().Get("jobname")); err != nil {
