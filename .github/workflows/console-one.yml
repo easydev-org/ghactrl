@@ -46,14 +46,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: start ghactrl-agent
+      - name: start ghactrl-agent (foreground: this step is the console)
         uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
-
-      - name: hold the job open so the agent stays alive
-        shell: bash
-        run: |
-          echo "agent started; RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
-          sleep 1200

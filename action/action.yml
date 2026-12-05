@@ -51,6 +51,14 @@ inputs:
       http://localhost:8080. Can be changed later by the operator with `ghactrl-cli operator --setproxy`.
     required: false
     default: ''
+  detach:
+    description: >-
+      false (default): run the agent in the FOREGROUND, so this step IS the console and blocks until the
+      job ends. This is the portable, reliable mode - it needs no `setsid` and no following `sleep`, and
+      it works on Linux, macOS and Windows alike. true: background the agent and return at once (POSIX
+      `setsid`; a following `sleep` must hold the job open).
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
@@ -64,6 +72,7 @@ runs:
         DISPATCH_SECRET: ${{ github.event.inputs.secret }}
         DISPATCH_SERVER: ${{ github.event.inputs.server }}
         GHACTRL_PROXY: ${{ inputs.proxy-target }}
+        GHACTRL_DETACH: ${{ inputs.detach }}
       run: |
         set -euo pipefail
         # MANUAL DISPATCH ONLY, and the three inputs must be present.
@@ -100,15 +109,26 @@ runs:
 
         export GHACTRL_INST="${GITHUB_RUN_ID:-run}-${GITHUB_RUN_ATTEMPT:-1}"
         echo "starting agent: job=${DISPATCH_JOBNAME} server=${DISPATCH_SERVER}"
-        # SETSID: its own session, so it survives this step (MEASURED: survives across steps).
         args=(-server "$DISPATCH_SERVER" -job "$DISPATCH_JOBNAME" -secret "$DISPATCH_SECRET" -inst "$GHACTRL_INST")
         [ -n "${GHACTRL_PROXY:-}" ] && args+=(-proxy "$GHACTRL_PROXY")
-        setsid "$bin" "${args[@]}" </dev/null >"${RUNNER_TEMP:-/tmp}/ghactrl-agent.log" 2>&1 &
+        logf="${RUNNER_TEMP:-/tmp}/ghactrl-agent.log"
+        # FOREGROUND BY DEFAULT: the step IS the console - it blocks until the job ends. This is the one
+        # mode that behaves identically on Linux, macOS and Windows and needs neither `setsid` nor a
+        # following `sleep`. DETACH=true backgrounds it (POSIX `setsid`; a `sleep` must then hold the job).
+        if [ "${GHACTRL_DETACH:-false}" != "true" ]; then
+          echo "running agent in the foreground on ${RUNNER_OS:-?}/${RUNNER_ARCH:-?}; job=${DISPATCH_JOBNAME}"
+          exec "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf"
+        fi
+        if command -v setsid >/dev/null 2>&1; then
+          setsid "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
+        else
+          "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
+        fi
         pid=$!
         sleep 3
         if kill -0 "$pid" 2>/dev/null; then
           echo "ghactrl-agent running (pid $pid); job=${DISPATCH_JOBNAME}"
-          echo "  log: ${RUNNER_TEMP:-/tmp}/ghactrl-agent.log"
+          echo "  log: $logf"
         else
-          echo "::error::ghactrl-agent exited immediately:"; cat "${RUNNER_TEMP:-/tmp}/ghactrl-agent.log" || true; exit 1
+          echo "::error::ghactrl-agent exited immediately:"; cat "$logf" || true; exit 1
         fi
