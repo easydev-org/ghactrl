@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,7 +77,7 @@ func TestOrchDrivesEachChildIndependently(t *testing.T) {
 		go func() {
 			orch := &orchClient{base: base, key: opKey}
 			c := &child{name: name}
-			driveChild(context.Background(), orch, name, "test", jobSpec{shell: "echo hi from " + name}, 8*time.Second, c)
+			driveChild(context.Background(), orch, name, "test", jobSpec{shell: "echo hi from " + name}, 8*time.Second, t.TempDir(), c)
 			results[name] = &res{ready: c.ready, exit: c.exit, err: c.err}
 			done <- struct{}{}
 		}()
@@ -124,3 +125,63 @@ func testFreePort(t *testing.T) int {
 var _ = client.New
 var _ = exec.Command
 var _ = os.Getenv
+
+// TestArtifactCollectedOverAgent proves a file a child produces is pulled back over the agent
+// (agentkit Download), not via any GitHub artifact: the script prints "artifact: <path>", orch
+// downloads it, and the saved file matches.
+func TestArtifactCollectedOverAgent(t *testing.T) {
+	port := testFreePort(t)
+	opKey := "testkey"
+	rl := ghrelay.New(ghrelay.Config{OperatorKey: opKey})
+	srv := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: rl.Handler()}
+	go srv.ListenAndServe()
+	defer srv.Close()
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	if err := waitHTTP(base+"/healthz", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	rl.SetAddr(fmt.Sprintf("ws://127.0.0.1:%d/ws", port))
+
+	job := "art-child"
+	go func() {
+		sec, addr, err := mint(base, opKey, job)
+		if err != nil {
+			t.Logf("mint: %v", err)
+			return
+		}
+		ag := server.New(server.Options{})
+		ag.Run(context.Background(), func(context.Context) (io.ReadWriter, error) {
+			u := fmt.Sprintf("%s?role=runner&jobname=%s&secret=%s&inst=%s&label=t", addr, job, sec, job)
+			c, _, err := websocket.DefaultDialer.Dial(u, nil)
+			if err != nil {
+				return nil, err
+			}
+			return ws.New(c), nil
+		}, server.RunOptions{Logf: func(string, ...any) {}})
+	}()
+
+	collectDir := t.TempDir()
+	// the "build" script writes a file and declares it as an artifact
+	script := "set -e\n" +
+		"echo BUILT-BINARY-PAYLOAD > out.bin\n" +
+		"sha256sum out.bin | cut -d' ' -f1 > /tmp/want\n" +
+		"echo artifact: $PWD/out.bin\n" +
+		"echo done\n"
+
+	orch := &orchClient{base: base, key: opKey}
+	c := &child{name: job}
+	driveChild(context.Background(), orch, job, "t", jobSpec{script: script, lang: "bash"}, 10*time.Second, collectDir, c)
+	if !c.ready || c.exit != 0 {
+		t.Fatalf("child: ready=%v exit=%d err=%v out=%v", c.ready, c.exit, c.err, c.out)
+	}
+	if len(c.artifacts) != 1 {
+		t.Fatalf("expected 1 artifact, got %v (out=%v)", c.artifacts, c.out)
+	}
+	b, err := os.ReadFile(c.artifacts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "BUILT-BINARY-PAYLOAD") {
+		t.Fatalf("artifact content = %q", b)
+	}
+}

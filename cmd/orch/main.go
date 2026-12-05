@@ -18,6 +18,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -54,13 +57,14 @@ type jobSpec struct {
 // child is one dispatched runner. It is driven independently: ready becomes true when its agent shows
 // up in /agents; if it never does, it simply ends with an error and the others are unaffected.
 type child struct {
-	name    string
-	target  string
-	ready   bool
-	started time.Time
-	out     []string
-	exit    int
-	err     error
+	name      string
+	target    string
+	ready     bool
+	started   time.Time
+	out       []string
+	exit      int
+	err       error
+	artifacts []string // local paths where downloaded artifacts were saved
 }
 
 func main() {
@@ -79,6 +83,7 @@ func main() {
 		readyWait  = flag.Duration("ready-wait", 4*time.Minute, "max time to wait for any one child to appear")
 		report     = flag.String("report", "orch-report.json", "where to write the JSON report")
 		childMax   = flag.Int("child-max-runtime", 300, "each child self-exits after this many seconds")
+		collectDir = flag.String("collect-dir", "artifacts", "where to save files the children produce (pulled over the agent)")
 	)
 	var targets stringSlice
 	flag.Var(&targets, "target", "a child runner label (repeatable), e.g. -target ubuntu-latest -target windows-latest")
@@ -157,7 +162,7 @@ func main() {
 		wg.Add(1)
 		go func(c *child) {
 			defer wg.Done()
-			driveChild(ctx, orch, c.name, c.target, spec, *readyWait, c)
+			driveChild(ctx, orch, c.name, c.target, spec, *readyWait, *collectDir, c)
 		}(c)
 	}
 	wg.Wait()
@@ -167,6 +172,10 @@ func main() {
 	ok := 0
 	for _, c := range children {
 		row := reportRow{Jobname: c.name, Target: c.target, Ready: c.ready, Exit: c.exit, Output: c.out}
+		for _, local := range c.artifacts {
+			row.Artifacts = append(row.Artifacts, artifactInfo{
+				Remote: filepath.Base(local), Local: local, Bytes: fileSize(local), Sha256: sha256File(local)})
+		}
 		if c.err != nil {
 			row.Error = c.err.Error()
 		}
@@ -188,7 +197,7 @@ func main() {
 
 // driveChild waits (up to readyWait) for ONE child's agent to appear in /agents, then runs the command
 // on it and keeps the result. It is fully independent of the other children.
-func driveChild(ctx context.Context, orch *orchClient, name, target string, spec jobSpec, readyWait time.Duration, c *child) {
+func driveChild(ctx context.Context, orch *orchClient, name, target string, spec jobSpec, readyWait time.Duration, collectDir string, c *child) {
 	c.started = time.Now()
 	deadline := time.Now().Add(readyWait)
 	for time.Now().Before(deadline) {
@@ -251,6 +260,81 @@ func driveChild(ctx context.Context, orch *orchClient, name, target string, spec
 		c.exit = int(j.Exit)
 	}
 	log.Printf("child %s (%s): exit %d", name, target, c.exit)
+
+	// Collect artifacts the script declared with lines "artifact: <remote-path>". We pull each with
+	// agentkit's streamed file transfer (Download), over the SAME agent connection — no GitHub
+	// artifact, no release, nothing but our own system. Save under <collectDir>/<child>/<base>.
+	remotes := parseArtifacts(lines)
+	if len(remotes) == 0 {
+		return
+	}
+	dir := filepath.Join(collectDir, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		c.err = fmt.Errorf("mkdir collect dir: %w", err)
+		return
+	}
+	for _, remote := range remotes {
+		local := filepath.Join(dir, filepath.Base(remote))
+		f, err := os.Create(local)
+		if err != nil {
+			log.Printf("child %s: open %s: %v", name, local, err)
+			continue
+		}
+		dlCtx, dc := context.WithTimeout(context.Background(), 10*time.Minute)
+		n, err := cl.Download(dlCtx, remote, f)
+		dc()
+		f.Close()
+		if err != nil {
+			os.Remove(local)
+			log.Printf("child %s: download %s: %v", name, remote, err)
+			c.err = fmt.Errorf("download %s: %w", remote, err)
+			continue
+		}
+		sum := sha256File(local)
+		log.Printf("child %s: collected %s (%d bytes, sha256 %s)", name, filepath.Base(local), n, sum[:12])
+		c.artifacts = append(c.artifacts, local)
+	}
+}
+
+// parseArtifacts finds lines of the form "artifact: <path>" (and a tolerant "ARTIFACT <path>").
+func parseArtifacts(lines []string) []string {
+	var out []string
+	for _, ln := range lines {
+		t := strings.TrimSpace(ln)
+		low := strings.ToLower(t)
+		var p string
+		switch {
+		case strings.HasPrefix(low, "artifact:"):
+			p = strings.TrimSpace(t[len("artifact:"):])
+		case strings.HasPrefix(low, "artifact "):
+			p = strings.TrimSpace(t[len("artifact "):])
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func fileSize(path string) int64 {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func sha256File(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ---- relay helpers ----------------------------------------------------------------------
@@ -454,12 +538,21 @@ func randomKey() string {
 }
 
 type reportRow struct {
-	Jobname string   `json:"jobname"`
-	Target  string   `json:"target"`
-	Ready   bool     `json:"ready"`
-	Exit    int      `json:"exit"`
-	Output  []string `json:"output,omitempty"`
-	Error   string   `json:"error,omitempty"`
+	Jobname   string         `json:"jobname"`
+	Target    string         `json:"target"`
+	Ready     bool           `json:"ready"`
+	Exit      int            `json:"exit"`
+	Output    []string       `json:"output,omitempty"`
+	Artifacts []artifactInfo `json:"artifacts,omitempty"`
+	Error     string         `json:"error,omitempty"`
+}
+
+// artifactInfo is one file orch pulled back over the agent (agentkit streamed file transfer).
+type artifactInfo struct {
+	Remote string `json:"remote"`
+	Local  string `json:"local"`
+	Bytes  int64  `json:"bytes"`
+	Sha256 string `json:"sha256"`
 }
 
 type stringSlice []string
