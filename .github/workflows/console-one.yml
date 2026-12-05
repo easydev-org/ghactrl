@@ -1,14 +1,11 @@
 name: console-one
 
-# ONE DISPATCH -> ONE CONSOLE ON ONE RUNNER. The runner label comes from a DISPATCH INPUT, so this starts
-# exactly one agent on the OS you ask for (no hardcoded 6-way matrix). A local `ghactrl-cli operator`
-# then drives that agent from your machine.
+# THE CANONICAL CONSOLE WORKFLOW. Copy this file into any repository that should be drivable from outside.
+# It does ONE thing: check out, then start the ghactrl agent in the FOREGROUND (the step IS the console,
+# so it blocks until the job ends - identical on Linux, macOS and Windows). Nothing else runs here.
 #
-# `runs-on: ${{ inputs.os }}` accepts any GitHub label: ubuntu-latest, ubuntu-26.04-arm, windows-latest,
-# windows-11-arm, macos-latest, macos-26-intel, ...
-#
-# The ghactrl action starts the agent and RETURNS; the `sleep` below keeps the job open while the
-# operator works (the agent is killed when the job ends).
+# The runner label comes from a DISPATCH INPUT, so one dispatch runs on exactly ONE runner (not a 6-way
+# matrix). A local `ghactrl-cli operator --job <jobname>` drives it.
 
 on:
   workflow_dispatch:
@@ -19,11 +16,11 @@ on:
         type: string
         default: ubuntu-latest
       jobname:
-        description: "console name (required by the control action)"
+        description: "console name (required by the action)"
         required: true
         type: string
       secret:
-        description: "one-time secret"
+        description: "one-time secret (minted by ghactrl-cli dispatch)"
         required: true
         type: string
       server:
@@ -36,18 +33,17 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: write   # the console may commit+push; drop it if this repo should be read-only
 
 jobs:
   console:
     runs-on: ${{ inputs.os }}
     name: ${{ inputs.os }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-
-      - name: start ghactrl-agent in the foreground (this step is the console)
-        uses: easydev-org/ghactrl/action@main
+      - uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
+          max-seconds: "3300"   # foreground cap; ends ~5 min before the job timeout

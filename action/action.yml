@@ -59,6 +59,13 @@ inputs:
       `setsid`; a following `sleep` must hold the job open).
     required: false
     default: 'false'
+  max-seconds:
+    description: >-
+      In the FOREGROUND, a cap on how long the agent may run before the step ends (0 = no cap; the
+      workflow's own timeout-minutes still bounds it). Enforced with `timeout` where it exists (Linux,
+      macOS); on Windows the workflow's timeout-minutes is the cap.
+    required: false
+    default: '0'
 
 runs:
   using: 'composite'
@@ -73,6 +80,7 @@ runs:
         DISPATCH_SERVER: ${{ github.event.inputs.server }}
         GHACTRL_PROXY: ${{ inputs.proxy-target }}
         GHACTRL_DETACH: ${{ inputs.detach }}
+        GHACTRL_MAX_SECONDS: ${{ inputs.max-seconds }}
       run: |
         set -euo pipefail
         # MANUAL DISPATCH ONLY, and the three inputs must be present.
@@ -117,7 +125,15 @@ runs:
         # following `sleep`. DETACH=true backgrounds it (POSIX `setsid`; a `sleep` must then hold the job).
         if [ "${GHACTRL_DETACH:-false}" != "true" ]; then
           echo "running agent in the foreground on ${RUNNER_OS:-?}/${RUNNER_ARCH:-?}; job=${DISPATCH_JOBNAME}"
-          exec "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf"
+          # a foreground cap where `timeout` exists (Linux/macOS); on Windows the workflow timeout-minutes
+          # is the cap. When it expires the agent is ended and the step returns normally.
+          if [ "${GHACTRL_MAX_SECONDS:-0}" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+            timeout --signal=TERM --kill-after=10s "${GHACTRL_MAX_SECONDS}s" "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf" || true
+          else
+            exec "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf"
+          fi
+          echo "agent ended; step done"
+          exit 0
         fi
         if command -v setsid >/dev/null 2>&1; then
           setsid "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &

@@ -1,55 +1,63 @@
-# control — run the ghactrl agent inside a job
+# the ghactrl console action
 
-`control` runs **ghactrl-agent** in this job: it connects OUT to a `ghactrl-server`, adopts the job's
-registered git identity, serves a live control console to an operator, and can publish a local service
-under `<jobname>.<visitor domain>`. The step returns at once; the agent runs for the rest of the job.
+This action runs **ghactrl-agent** inside a job: it connects OUT to a `ghactrl-server`, adopts the job's
+registered git identity, and lets an operator drive it from their machine. Optionally it publishes a
+local service under `<jobname>.<visitor domain>`.
 
-## Using it
+## It is a DEDICATED console workflow, not a step to drop into an existing job
 
-The workflow must be **manual** and must declare three dispatch inputs — a `ghactrl-cli dispatch`
-fills them (it mints the secret from the server first):
+The step **blocks in the foreground until the job ends** (that is the console). So do not add it in the
+middle of a job that has other work to do - put it in its own workflow that does nothing else:
 
 ```yaml
+# copy this into the repo you want to be drivable (a complete example is in examples/console-one.yml)
+name: console
 on:
   workflow_dispatch:
     inputs:
-      jobname: { required: true, type: string }  # console name + subdomain
-      secret:  { required: true, type: string }  # one-time secret, ~10 min, single use
-      server:  { required: true, type: string }  # wss://<relay>/ws
-
-# ...
-- uses: easydev-org/ghactrl/action@main
-  with:
-    release: v0.0.3                 # the ghactrl release to take the agent binary from
-    proxy-target: ""                # optional: http://localhost:8080 to publish
+      os:               { required: true,  type: string, default: ubuntu-latest }  # one runner, not a matrix
+      jobname:          { required: true,  type: string }
+      secret:           { required: true,  type: string }
+      server:           { required: true,  type: string }
+      proxy-target:     { required: false, type: string }
+permissions:
+  contents: write        # the console may push; drop for read-only
+jobs:
+  console:
+    runs-on: ${{ inputs.os }}      # the dispatch input picks the runner -> exactly ONE runner per dispatch
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.3
+          proxy-target: ${{ inputs.proxy-target }}
+          max-seconds: "3300"
 ```
 
-Do **not** pass `jobname/secret/server` through `with:` — the action reads them from the DISPATCH
-INPUTS, so a push or schedule can never start a console and the secret cannot be hardcoded. The action
-refuses any non-dispatch event, or an empty jobname/secret/server.
+Why `runs-on: ${{ inputs.os }}` and not a `matrix:`: a matrix runs EVERY entry on every dispatch (six
+runners for six OSes); an input runs exactly the one you ask for. Dispatch six times to get six.
 
-The step returns immediately; add `- run: sleep 3600` after it if you want the job to stay open while
-the operator works (otherwise the job ends and the agent stops).
+## Inputs
 
-## Driving it (operator)
+| input | meaning |
+|---|---|
+| `release` | the ghactrl release to download the agent from (e.g. `v0.0.3`) |
+| `proxy-target` | optional local service to publish, e.g. `http://localhost:8080` |
+| `max-seconds` | foreground cap (0 = none; the workflow's `timeout-minutes` still bounds it) |
+| `detach` | `false` (default, foreground, portable) or `true` (background; POSIX `setsid` + a holding `sleep`) |
 
-The operator uses `ghactrl-cli` (in the `ghactrl` repo), holding the server's operator key — **not** the
-one-time secret:
+The **jobname, secret and server are read from the dispatch inputs**, not from `with:`. The action
+refuses any non-dispatch event, or an empty jobname/secret/server, so a push or schedule can never open
+a console.
+
+## Driving it
 
 ```sh
-ghactrl-cli dispatch --target myrepo --job myjob --user agent-A   # mints secret + dispatches
-ghactrl-cli operator --job myjob --exec "df -h"                   # run a command
-ghactrl-cli operator --job myjob --setproxy http://localhost:8080 # publish / re-point the service
+ghactrl-cli dispatch --target console --job myjob --user agent-A --input os=windows-latest
+ghactrl-cli operator --job myjob --exec "systeminfo"
+ghactrl-cli operator --job myjob --setproxy http://localhost:8080
 ```
 
-## Why the agent binary is downloaded, not Python
-
-`ghactrl-agent` is one static Go binary per platform. The action picks
-`ghactrl-agent-<os>-<arch>` from the ghactrl release for `$RUNNER_OS/$RUNNER_ARCH`, so the SAME action
-runs on Linux, macOS and Windows runners. The only platform difference is the shell the agent uses to
-run an operator's line; everything else (WebSocket, git identity, HTTP forwarding) is identical.
-
-## What this repo does NOT provide
-
-The **server** (`ghactrl-server`), the **operator CLI** (`ghactrl-cli`), and the deployment tooling all
-live in the `ghactrl` repo. This repo is only the runner-side action that downloads and runs the agent.
+The operator (with the server's key) drives the agent regardless of the runner's OS - Windows, macOS and
+Linux agents all connect to the same server.
