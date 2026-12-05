@@ -25,6 +25,11 @@ Two channels, on purpose:
 Identity is a plain REST lookup: the agent adopts the dispatch's registered `git user.name/email` by
 fetching `/ident` at start.
 
+**The relay is a switchboard, not a router of routers.** For each `jobname` it holds one operator and one
+agent and forwards bytes between exactly those two — `client → relay → agent`, never via an orchestrator.
+orchd is just another operator client. See **[docs/architecture.md](docs/architecture.md)** for the full
+topology, where each component runs, and the two relay placements (`-mode quick` / `-mode external`).
+
 ---
 
 ## Setup
