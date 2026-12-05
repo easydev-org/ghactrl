@@ -92,8 +92,10 @@ runs:
           if [ -z "${!v:-}" ]; then echo "::error::this dispatch is missing ${v#DISPATCH_}"; exit 2; fi
         done
 
-        # pick the agent binary for THIS runner
+        # pick the agent binary for THIS runner. The release assets are named by GOOS
+        # (linux/darwin/windows), but RUNNER_OS is Linux/macOS/Windows - so macOS maps to darwin.
         os="$(echo "${RUNNER_OS:-Linux}" | tr '[:upper:]' '[:lower:]')"
+        [ "$os" = macos ] && os=darwin
         case "${RUNNER_ARCH:-X64}" in
           X64) arch=amd64 ;;
           ARM64) arch=arm64 ;;
