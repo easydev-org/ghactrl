@@ -1107,6 +1107,12 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/probe/job", rl.handleProbeJob)
 	mux.HandleFunc("/probe/follow", rl.handleProbeFollow)
 	mux.HandleFunc("/ui", rl.handleUI)
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		// a tiny inline SVG favicon so browsers stop 404-ing (and the tab looks right)
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Cache-Control", "max-age=86400")
+		fmt.Fprint(w, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#4c9aff"/><text x="16" y="23" font-size="19" text-anchor="middle" fill="#fff" font-family="sans-serif">⚡</text></svg>`)
+	})
 	mux.HandleFunc("/ws", rl.handleWS)
 	mux.HandleFunc("/", rl.rootHandler)
 	return mux

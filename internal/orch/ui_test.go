@@ -26,12 +26,12 @@ func TestDashboardServed(t *testing.T) {
 	}
 	// /ui always works
 	body := httpGetStr(t, base+"/ui", nil)
-	if !strings.Contains(body, "ghactrl relay") || !strings.Contains(body, "/probe/follow") {
+	if !strings.Contains(body, "<title>ghactrl</title>") || !strings.Contains(body, "/probe/follow") {
 		t.Fatalf("/ui missing dashboard: %q", body[:min(80, len(body))])
 	}
 	// "/" on the control host (no such job) -> dashboard
 	body = httpGetStr(t, base+"/", nil)
-	if !strings.Contains(body, "ghactrl relay") {
+	if !strings.Contains(body, "<title>ghactrl</title>") {
 		t.Fatalf("/ on control host not dashboard")
 	}
 	// ?key= auth is accepted by /agents
