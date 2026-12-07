@@ -31,6 +31,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -312,12 +313,19 @@ var upgrader = websocket.Upgrader{
 }
 
 func (r *relay) opAuthorized(req *http.Request) bool {
+	if r.opKey == "" {
+		return true
+	}
 	got := ""
 	if h := req.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		got = strings.TrimPrefix(h, "Bearer ")
 	}
-	if r.opKey == "" {
-		return true
+	// also accept ?key= / ?token= (browsers' EventSource cannot set headers; the dashboard uses these)
+	if got == "" {
+		got = req.URL.Query().Get("key")
+	}
+	if got == "" {
+		got = req.URL.Query().Get("token")
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(r.opKey)) == 1
 }
@@ -599,6 +607,36 @@ func (r *relay) dropJobIfEmpty(name string, j *job, empty bool) {
 
 // proxyHandler serves public HTTP for <jobname>.<domain>: it forwards the request down the job's proxy
 // bridge as one Http frame and returns the matching HttpResp.
+//
+//go:embed ui.html
+var uiHTML []byte
+
+func (r *relay) handleUI(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write(uiHTML)
+}
+
+// rootHandler serves the dashboard for the CONTROL host (the relay itself / a quick-tunnel domain),
+// and proxies everything else to <jobname>.<visitor-domain>. A request is "control" when its first
+// host label is not a live job.
+func (r *relay) rootHandler(w http.ResponseWriter, req *http.Request) {
+	// explicit UI paths on any host
+	if req.URL.Path == "/ui" || req.URL.Path == "/ui/" {
+		r.handleUI(w, req)
+		return
+	}
+	name := jobFromRequest(req)
+	r.mu.Lock()
+	j := r.jobs[name]
+	r.mu.Unlock()
+	if j == nil && req.URL.Path == "/" {
+		// control host landing page
+		r.handleUI(w, req)
+		return
+	}
+	r.proxyHandler(w, req)
+}
+
 func (r *relay) proxyHandler(w http.ResponseWriter, req *http.Request) {
 	name := jobFromRequest(req)
 	r.mu.Lock()
@@ -1064,8 +1102,9 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/probe/jobs", rl.handleProbeJobs)
 	mux.HandleFunc("/probe/job", rl.handleProbeJob)
 	mux.HandleFunc("/probe/follow", rl.handleProbeFollow)
+	mux.HandleFunc("/ui", rl.handleUI)
 	mux.HandleFunc("/ws", rl.handleWS)
-	mux.HandleFunc("/", rl.proxyHandler)
+	mux.HandleFunc("/", rl.rootHandler)
 	return mux
 }
 

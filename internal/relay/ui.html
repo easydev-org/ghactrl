@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ghactrl relay</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#c9d1d9; --dim:#8b949e; --acc:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2;}
+  header h1 { font-size:14px; margin:0; color:var(--acc); }
+  input, button { font:inherit; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 8px; }
+  button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  #key { width:280px; }
+  main { display:grid; grid-template-columns: 320px 1fr; gap:0; height:calc(100vh - 49px); }
+  #agents { border-right:1px solid var(--line); overflow:auto; }
+  .agent { padding:8px 12px; border-bottom:1px solid var(--line); cursor:pointer; }
+  .agent:hover, .agent.sel { background:var(--panel); }
+  .agent .name { color:var(--acc); } .agent .lbl { color:var(--dim); font-size:12px; }
+  #right { display:grid; grid-template-rows: auto 1fr; min-width:0; }
+  #jobs { padding:8px 12px; border-bottom:1px solid var(--line); max-height:40%; overflow:auto; }
+  #jobs .job { padding:4px 8px; border-radius:6px; cursor:pointer; display:flex; gap:10px; }
+  #jobs .job:hover, #jobs .job.sel { background:var(--panel); }
+  .st-running{color:var(--warn);} .st-exited{color:var(--ok);} .st-killed{color:var(--err);} .st-done{color:var(--ok);} .st-unknown{color:var(--dim);}
+  #logwrap { min-height:0; display:grid; grid-template-rows:auto 1fr; }
+  #logbar { padding:6px 12px; border-bottom:1px solid var(--line); color:var(--dim); display:flex; gap:14px; }
+  #log { margin:0; padding:10px 12px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+  .muted { color:var(--dim); } .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:6px;}
+</style>
+</head>
+<body>
+<header>
+  <h1>ghactrl relay</h1>
+  <input id="key" type="password" placeholder="operator key" autocomplete="off">
+  <button id="save">save</button>
+  <span id="tunnel" class="muted"></span>
+  <span style="flex:1"></span>
+  <span id="status" class="muted"></span>
+  <button id="refresh">refresh</button>
+</header>
+<main>
+  <div id="agents"><div class="muted" style="padding:12px">no runners yet…</div></div>
+  <div id="right">
+    <div id="jobs"><span class="muted">select a runner</span></div>
+    <div id="logwrap">
+      <div id="logbar"><span id="loginfo" class="muted">no job selected</span></div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let KEY = localStorage.getItem("ghactrl_key") || "";
+let selectedAgent = null, selectedJob = null, es = null, pollTimer = null;
+
+$("key").value = KEY;
+$("save").onclick = () => { KEY = $("key").value.trim(); localStorage.setItem("ghactrl_key", KEY); boot(); };
+$("refresh").onclick = () => { loadAgents(); if (selectedAgent) loadJobs(selectedAgent); };
+
+async function api(path) {
+  const r = await fetch(path, { headers: KEY ? { "Authorization": "Bearer " + KEY } : {} });
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  return r.json();
+}
+
+function boot() {
+  loadInfo();
+  loadAgents();
+  clearInterval(pollTimer);
+  pollTimer = setInterval(loadAgents, 5000);
+}
+
+async function loadInfo() {
+  try { const i = await api("/info"); $("tunnel").textContent = i.addr ? ("tunnel: " + i.addr) : ""; } catch (e) {}
+}
+
+async function loadAgents() {
+  try {
+    const d = await api("/agents");
+    $("status").textContent = (d.agents ? d.agents.length : 0) + " runner(s)";
+    const box = $("agents");
+    if (!d.agents || d.agents.length === 0) { box.innerHTML = '<div class="muted" style="padding:12px">no runners yet…</div>'; return; }
+    box.innerHTML = "";
+    for (const a of d.agents) {
+      const el = document.createElement("div");
+      el.className = "agent" + (a.jobname === selectedAgent ? " sel" : "");
+      el.innerHTML = `<span class="dot"></span><span class="name">${a.jobname}</span><br><span class="lbl">${a.label || ""} ${a.who ? "· "+a.who : ""}</span>`;
+      el.onclick = () => { selectedAgent = a.jobname; selectedJob = null; loadAgents(); loadJobs(a.jobname); };
+      box.appendChild(el);
+    }
+  } catch (e) { $("status").textContent = "error: " + e.message; }
+}
+
+async function loadJobs(job) {
+  stopStream();
+  try {
+    const d = await api("/probe/jobs?jobname=" + encodeURIComponent(job));
+    const box = $("jobs");
+    if (!d.jobs || d.jobs.length === 0) { box.innerHTML = '<span class="muted">no jobs on this runner yet</span>'; return; }
+    box.innerHTML = "";
+    for (const j of d.jobs) {
+      const el = document.createElement("div");
+      el.className = "job" + (j.job_id === selectedJob ? " sel" : "");
+      el.innerHTML = `<span class="st-${j.state}">${j.state}</span> <span>${j.job_id}</span> <span class="muted">exit ${j.exit}</span> <span class="muted">${(j.command||"").slice(0,60)}</span>`;
+      el.onclick = () => { selectedJob = j.job_id; loadJobs(job); stream(job, j.job_id); };
+      box.appendChild(el);
+    }
+  } catch (e) { $("jobs").textContent = "probe error: " + e.message; }
+}
+
+function stopStream() { if (es) { es.close(); es = null; } }
+
+function stream(job, id) {
+  stopStream();
+  $("log").textContent = "";
+  $("loginfo").textContent = job + " / " + id + " (live)";
+  const q = "jobname=" + encodeURIComponent(job) + "&id=" + encodeURIComponent(id) + (KEY ? "&key=" + encodeURIComponent(KEY) : "");
+  es = new EventSource("/probe/follow?" + q);
+  es.onmessage = (ev) => {
+    try { const d = JSON.parse(ev.data); if (d.output) $("log").textContent += d.output; $("log").scrollTop = $("log").scrollHeight; } catch (e) {}
+  };
+  es.addEventListener("done", (ev) => {
+    try { const d = JSON.parse(ev.data); $("loginfo").textContent = job + " / " + id + " — " + d.state + " (exit " + d.exit + ")"; } catch (e) {}
+    stopStream(); if (selectedAgent) loadJobs(selectedAgent);
+  });
+  es.onerror = () => { stopStream(); };
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Enter" && document.activeElement === $("key")) $("save").click(); });
+boot();
+</script>
+</body>
+</html>
