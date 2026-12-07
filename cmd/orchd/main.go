@@ -81,6 +81,19 @@ func main() {
 	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]string{"tunnel": srv.TunnelURL(), "control": ctrlURL})
 	})
+	mux.HandleFunc("/probe", func(w http.ResponseWriter, r *http.Request) {
+		job := r.URL.Query().Get("jobname")
+		if job == "" {
+			http.Error(w, "jobname required", 400)
+			return
+		}
+		caps, err := srv.ProbeCaps(r.Context(), job)
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, caps)
+	})
 	mux.HandleFunc("/agents", func(w http.ResponseWriter, r *http.Request) {
 		ags, err := srv.Agents()
 		if err != nil {
@@ -117,6 +130,7 @@ func main() {
 			Shell   string   `json:"shell"`
 			Script  string   `json:"script"`
 			Lang    string   `json:"lang"`
+			Argv    []string `json:"argv"`
 			Args    []string `json:"args"`
 			Cwd     string   `json:"cwd"`
 			Env     []string `json:"env"`
@@ -131,7 +145,7 @@ func main() {
 			to = 600
 		}
 		res, err := srv.Run(r.Context(), job, orch.JobSpec{
-			Shell: body.Shell, Script: body.Script, Lang: body.Lang, Args: body.Args,
+			Shell: body.Shell, Script: body.Script, Lang: body.Lang, Argv: body.Argv, Args: body.Args,
 			Cwd: body.Cwd, Env: body.Env,
 		}, time.Duration(to)*time.Second)
 		if err != nil {

@@ -256,6 +256,7 @@ type JobSpec struct {
 	Shell  string
 	Script string
 	Lang   string
+	Argv   []string // run this executable+args directly (no shell) - platform-portable
 	Args   []string
 	Cwd    string   // working directory on the runner (relative to its root or absolute)
 	Env    []string // "K=V" extra environment for the job
@@ -298,9 +299,12 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 	}
 
 	req := &agentkitpb.ExecRequest{Cwd: spec.Cwd, Env: spec.Env, Args: spec.Args}
-	if spec.Script != "" {
+	switch {
+	case len(spec.Argv) > 0:
+		req.Argv = spec.Argv
+	case spec.Script != "":
 		req.Script, req.Lang = spec.Script, spec.Lang
-	} else {
+	default:
 		req.Shell = spec.Shell
 	}
 	id, err := cl.StartOpts(runCtx, req)
@@ -857,3 +861,160 @@ func randomKey() string {
 func readFile(p string) ([]byte, error) { return os.ReadFile(p) }
 
 func urlQueryEscape(s string) string { return url.QueryEscape(s) }
+
+// ============================ capability probe ============================
+
+// Caps is what a runner can actually do, measured ON the agent (not guessed from its label). The
+// Scheduler requests this per Task, before any Job runs, and fails the Task early if a required
+// capability is missing - instead of discovering it halfway through.
+type Caps struct {
+	OS            string  `json:"os"`   // linux | windows | darwin (agent runtime.GOOS)
+	Arch          string  `json:"arch"` // amd64 | arm64
+	Python        bool    `json:"python"`
+	PythonCmd     string  `json:"python_cmd"`  // resolved executable (e.g. /usr/bin/python3 or C:\...\python.exe)
+	PythonLang    string  `json:"python_lang"` // the agentkit lang name for it: "python3" or "python"
+	Node          bool    `json:"node"`
+	NodeCmd       string  `json:"node_cmd"`
+	Docker        bool    `json:"docker"`
+	DockerVersion string  `json:"docker_version,omitempty"`
+	KVM           bool    `json:"kvm"`
+	MemGB         float64 `json:"mem_gb"`
+	DiskGB        float64 `json:"disk_gb"`
+	Error         string  `json:"error,omitempty"`
+}
+
+// runArgvOn runs an argv job on the child and returns its combined output and exit code. No shell, so
+// quoting is identical on every OS.
+func runArgvOn(ctx context.Context, cl *client.Client, timeout time.Duration, argv ...string) (string, int) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	id, err := cl.StartOpts(cctx, &agentkitpb.ExecRequest{Argv: argv})
+	if err != nil {
+		return "", -1
+	}
+	var sb strings.Builder
+	j, err := cl.Follow(cctx, id, func(chunk string) { sb.WriteString(chunk) })
+	code := 0
+	if j != nil {
+		code = int(j.Exit)
+	}
+	if err != nil && code == 0 {
+		code = -1
+	}
+	return sb.String(), code
+}
+
+// ProbeCaps measures the runner's capabilities. It first reads the agent `info` (OS, arch, which
+// script interpreters exist and their exact paths), then probes docker (daemon reachable), KVM
+// (/dev/kvm on linux), RAM and free disk with platform-specific argv commands.
+func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	defer cl.Close()
+
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := cl.Ping(pctx); err != nil {
+		return nil, fmt.Errorf("ping: %w", err)
+	}
+	info, err := cl.Info(pctx)
+	if err != nil {
+		return nil, err
+	}
+	c := &Caps{OS: info.Os, Arch: info.Arch}
+	// Interpreters: prefer python3, fall back to python; node is node.
+	var pyFallback string
+	for _, it := range info.Interpreters {
+		if it == nil || !it.Available {
+			continue
+		}
+		switch it.Lang {
+		case "python3":
+			c.Python, c.PythonCmd, c.PythonLang = true, it.Command, "python3"
+		case "python":
+			if pyFallback == "" {
+				pyFallback = it.Command
+			}
+		case "node":
+			c.Node, c.NodeCmd = true, it.Command
+		}
+	}
+	if !c.Python && pyFallback != "" {
+		c.Python, c.PythonCmd, c.PythonLang = true, pyFallback, "python"
+	}
+
+	// docker: ask the daemon for its version, so a client-only install (or a down daemon) reads false.
+	if out, code := runArgvOn(ctx, cl, 20*time.Second, "docker", "version", "--format", "{{.Server.Version}}"); code == 0 {
+		c.Docker = true
+		c.DockerVersion = strings.TrimSpace(out)
+	}
+
+	// mem + disk: platform-specific, tiny argv commands.
+	switch c.OS {
+	case "linux":
+		if _, code := runArgvOn(ctx, cl, 10*time.Second, "sh", "-c",
+			"test -e /dev/kvm && test -r /dev/kvm && test -w /dev/kvm"); code == 0 {
+			c.KVM = true
+		}
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "sh", "-c",
+			"awk '/MemTotal/{print $2*1024}' /proc/meminfo"); code == 0 {
+			c.MemGB = parseBytesToGB(out)
+		}
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "/"); code == 0 {
+			c.DiskGB = parseDfKbAvailGB(out)
+		}
+	case "darwin":
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "sysctl", "-n", "hw.memsize"); code == 0 {
+			c.MemGB = parseBytesToGB(out)
+		}
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "/"); code == 0 {
+			c.DiskGB = parseDfKbAvailGB(out)
+		}
+	case "windows":
+		if out, code := runArgvOn(ctx, cl, 20*time.Second, "powershell", "-NoProfile", "-Command",
+			"[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1)"); code == 0 {
+			c.MemGB = parseFloatGB(out)
+		}
+		if out, code := runArgvOn(ctx, cl, 20*time.Second, "powershell", "-NoProfile", "-Command",
+			"[math]::Round((Get-PSDrive C).Free/1GB,1)"); code == 0 {
+			c.DiskGB = parseFloatGB(out)
+		}
+	}
+	return c, nil
+}
+
+func parseBytesToGB(s string) float64 {
+	f := strings.Fields(strings.TrimSpace(s))
+	for i := len(f) - 1; i >= 0; i-- {
+		if v, err := strconv.ParseFloat(f[i], 64); err == nil && v > 0 {
+			return float64(int(v/1024/1024/1024*10)) / 10
+		}
+	}
+	return 0
+}
+
+func parseFloatGB(s string) float64 {
+	if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+		return v
+	}
+	return 0
+}
+
+// parseDfKbAvailGB reads the "Available" column (POSIX df -Pk: 1K blocks) from the last line.
+func parseDfKbAvailGB(s string) float64 {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) < 2 {
+		return 0
+	}
+	f := strings.Fields(lines[len(lines)-1])
+	if len(f) < 4 {
+		return 0
+	}
+	if kb, err := strconv.ParseFloat(f[3], 64); err == nil {
+		return float64(int(kb/1024/1024*10)) / 10
+	}
+	return 0
+}

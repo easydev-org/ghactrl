@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -47,12 +48,20 @@ func main() {
 	label := flag.String("label", os.Getenv("GHACTRL_LABEL"), "free label for this runner (e.g. its OS); shown by the relay /agents")
 	maxRun := flag.Duration("max-runtime", 0, "exit after this long (0 = forever); a child in a fan-out sets it so its job ends cleanly")
 	maxDown := flag.Duration("max-downtime", 90*time.Second, "exit if the relay is unreachable for this long (the orchestrator is gone)")
+	agentLog := flag.String("agentlog", os.Getenv("GHACTRL_AGENTLOG"), "also write agent logs to this file (pulled on demand by /probe/agentlog; empty = stderr only)")
 	flag.Parse()
 	if *serverFlag == "" || *job == "" || *secret == "" {
 		log.Fatal("ghactrl-agent needs -server, -job and -secret")
 	}
 	if *inst == "" {
 		*inst = randHex(6)
+	}
+	// PULL-ON-DEMAND agent log: write to a local file (no network push). The relay only reads it when a
+	// front-end/CLI asks, via the agent's own file_get. Keep it bounded so it cannot grow forever.
+	if *agentLog != "" {
+		if f, err := openRingFile(*agentLog, 2<<20); err == nil {
+			log.SetOutput(io.MultiWriter(os.Stderr, f))
+		}
 	}
 
 	var mu sync.Mutex
@@ -282,4 +291,20 @@ func randHex(n int) string {
 		o[i*2+1] = h[c&0xf]
 	}
 	return string(o)
+}
+
+// openRingFile opens (creating) a log file capped at `cap` bytes: once it would exceed cap, it is
+// truncated in place so the file never grows beyond cap. Good enough for a "recent agent log" tail.
+func openRingFile(path string, cap int64) (*os.File, error) {
+	if d := filepath.Dir(path); d != "" {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if fi, e := f.Stat(); e == nil && fi.Size() > cap {
+		_ = f.Truncate(0)
+	}
+	return f, nil
 }
