@@ -78,7 +78,7 @@ func TestExternalModeSharedRelay(t *testing.T) {
 	// 4. the shared relay must SEE the agent (proves /agents works cross-process)
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(base + "/agents")
+		resp, err := http.Get(base + "/agents?key=sharedkey")
 		if err == nil {
 			var out struct {
 				Agents []struct {

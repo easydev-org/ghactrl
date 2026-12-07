@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -518,7 +519,11 @@ func (s *Server) Agents() ([]Agent, error) {
 	var out struct {
 		Agents []Agent `json:"agents"`
 	}
-	if err := getJSON(s.base+"/agents", &out); err != nil {
+	url := s.base + "/agents"
+	if s.cfg.OpKey != "" {
+		url += "?key=" + urlQueryEscape(s.cfg.OpKey)
+	}
+	if err := getJSON(url, &out); err != nil {
 		return nil, err
 	}
 	return out.Agents, nil
@@ -850,3 +855,5 @@ func randomKey() string {
 
 // (test helper)
 func readFile(p string) ([]byte, error) { return os.ReadFile(p) }
+
+func urlQueryEscape(s string) string { return url.QueryEscape(s) }

@@ -940,7 +940,11 @@ func (r *relay) handleIdent(w http.ResponseWriter, req *http.Request) {
 // handleAgents lists the agents that are online RIGHT NOW (their jobname and label). An orchestrator
 // uses it to see who has come up, without waiting for all of them: it polls, and drives each agent the
 // moment it appears.
-func (r *relay) handleAgents(w http.ResponseWriter, _ *http.Request) {
+func (r *relay) handleAgents(w http.ResponseWriter, req *http.Request) {
+	if !r.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
 	type agentView struct {
 		Jobname string `json:"jobname"`
 		Label   string `json:"label"`
