@@ -1022,8 +1022,11 @@ func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
 	// mem + disk: platform-specific, tiny argv commands.
 	switch c.OS {
 	case "linux":
-		if _, code := runArgvOn(ctx, cl, 10*time.Second, "sh", "-c",
-			"test -e /dev/kvm && test -r /dev/kvm && test -w /dev/kvm"); code == 0 {
+		// KVM capability = the host EXPOSES /dev/kvm (nested virt available). Whether the current user
+		// can open it is a runtime concern the job handles (runner has passwordless sudo: chmod, or a
+		// container with --device /dev/kvm). Requiring non-root r/w here wrongly failed GitHub runners
+		// where /dev/kvm is root:kvm 660.
+		if _, code := runArgvOn(ctx, cl, 10*time.Second, "sh", "-c", "test -e /dev/kvm"); code == 0 {
 			c.KVM = true
 		}
 		if out, code := runArgvOn(ctx, cl, 10*time.Second, "sh", "-c",
