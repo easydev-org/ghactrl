@@ -411,7 +411,7 @@ func (o *orchClient) agentReady(jobname string) (bool, error) {
 			Jobname string `json:"jobname"`
 		} `json:"agents"`
 	}
-	if err := getJSON(o.base+"/agents", &out); err != nil {
+	if err := getJSONKey(o.base+"/agents", o.key, &out); err != nil {
 		return false, err
 	}
 	for _, a := range out.Agents {
@@ -585,6 +585,23 @@ func postJSON(url, key string, in, out any) error {
 		return json.NewDecoder(resp.Body).Decode(out)
 	}
 	return nil
+}
+
+func getJSONKey(url, key string, out any) error {
+	req, _ := http.NewRequest("GET", url, nil)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func getJSON(url string, out any) error {
