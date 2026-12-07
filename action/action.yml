@@ -84,6 +84,7 @@ runs:
         GHACTRL_LABEL: ${{ inputs.label }}
         GHACTRL_MAX_RUNTIME: ${{ inputs.max-runtime }}
         GHACTRL_MAX_DOWNTIME: ${{ inputs.max-downtime }}
+        GHACTRL_SUDO: ${{ inputs.sudo }}
       run: |
         set -euo pipefail
         # MANUAL DISPATCH ONLY, and the three inputs must be present.
@@ -128,6 +129,12 @@ runs:
         [ "${GHACTRL_MAX_DOWNTIME:-0}" -gt 0 ] 2>/dev/null && args+=(-max-downtime "${GHACTRL_MAX_DOWNTIME}s")
         [ -n "${GHACTRL_PROXY:-}" ] && args+=(-proxy "$GHACTRL_PROXY")
         logf="${RUNNER_TEMP:-/tmp}/ghactrl-agent.log"
+        # run the whole agent as root when asked (unix, not already root); `sudo -E` keeps PYTHONPATH
+        # and the tokens the jobs need. Every job the agent spawns then runs as root too.
+        run=()
+        if [ "${GHACTRL_SUDO:-false}" = "true" ] && [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
+          run=(sudo -E)
+        fi
         # FOREGROUND BY DEFAULT: the step IS the console - it blocks until the job ends. This is the one
         # mode that behaves identically on Linux, macOS and Windows and needs neither `setsid` nor a
         # following `sleep`. DETACH=true backgrounds it (POSIX `setsid`; a `sleep` must then hold the job).
@@ -136,17 +143,17 @@ runs:
           # a foreground cap where `timeout` exists (Linux/macOS); on Windows the workflow timeout-minutes
           # is the cap. When it expires the agent is ended and the step returns normally.
           if [ "${GHACTRL_MAX_SECONDS:-0}" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
-            timeout --signal=TERM --kill-after=10s "${GHACTRL_MAX_SECONDS}s" "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf" || true
+            timeout --signal=TERM --kill-after=10s "${GHACTRL_MAX_SECONDS}s" "${run[@]}" "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf" || true
           else
-            exec "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf"
+            exec "${run[@]}" "$bin" "${args[@]}" </dev/null 2>&1 | tee "$logf"
           fi
           echo "agent ended; step done"
           exit 0
         fi
         if command -v setsid >/dev/null 2>&1; then
-          setsid "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
+          setsid "${run[@]}" "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
         else
-          "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
+          "${run[@]}" "$bin" "${args[@]}" </dev/null >"$logf" 2>&1 &
         fi
         pid=$!
         sleep 3
