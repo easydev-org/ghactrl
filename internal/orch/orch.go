@@ -85,6 +85,15 @@ type Server struct {
 	mu       sync.Mutex
 	children map[string]*Child
 	seq      int
+
+	// ONE operator connection per child, shared by every concurrent operation. The relay broadcasts the
+	// agent's replies to every operator channel, so opening a second connection for the same jobname
+	// (two parallel Jobs) makes both connections steal each other's frames (request ids both start at 1).
+	// A single shared client has a per-connection id allocator and routes replies by id, so concurrent
+	// calls are safe. cconns is keyed by jobname; a dead client is dialed again on next use.
+	cconnMu sync.Mutex
+	cconns  map[string]*client.Client
+	raws    map[string]*websocket.Conn
 }
 
 // Child is one dispatched runner.
@@ -129,7 +138,8 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 			return nil, fmt.Errorf("mode=external needs RelayBase (http base) and PublicAddr (wss url)")
 		}
 		base := strings.TrimRight(cfg.RelayBase, "/")
-		s := &Server{cfg: cfg, tunnelURL: cfg.PublicAddr, base: base, children: map[string]*Child{}}
+		s := &Server{cfg: cfg, tunnelURL: cfg.PublicAddr, base: base, children: map[string]*Child{},
+			cconns: map[string]*client.Client{}, raws: map[string]*websocket.Conn{}}
 		// sanity: the remote relay must be up
 		if err := waitHTTP(base+"/healthz", 10*time.Second); err != nil {
 			return nil, fmt.Errorf("remote relay not reachable at %s: %w", base, err)
@@ -186,6 +196,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	s := &Server{
 		cfg: cfg, rl: rl, relayPort: port, tunnelURL: wsURL, stopCFD: stop,
 		base: base, children: map[string]*Child{},
+		cconns: map[string]*client.Client{}, raws: map[string]*websocket.Conn{},
 	}
 	log.Printf("orch: mode=%s relay %s, public %s", cfg.Mode, s.base, wsURL)
 	return s, nil
@@ -285,12 +296,10 @@ type ArtifactInfo struct {
 
 // Run sends one job to a child's agent and waits for it, collecting any declared artifacts.
 func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout time.Duration) (*JobResult, error) {
-	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	cl, err := s.conn(jobname)
 	if err != nil {
 		return nil, err
 	}
-	defer raw.Close()
-	defer cl.Close()
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -392,12 +401,10 @@ func (s *Server) pullArtifact(cl *client.Client, jobname, remote string) (*Artif
 
 // PutFile writes one file to the child (fast path for a single small file). For many files use PutTree.
 func (s *Server) PutFile(ctx context.Context, jobname, path string, data []byte, mode uint32) error {
-	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	cl, err := s.conn(jobname)
 	if err != nil {
 		return err
 	}
-	defer raw.Close()
-	defer cl.Close()
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	return cl.Write(wctx, path, data, mode)
@@ -408,12 +415,10 @@ func (s *Server) PutFile(ctx context.Context, jobname, path string, data []byte,
 // a Python orchestration sends a workspace - a run script plus compose.yaml, configs, data - instead of
 // only one script.
 func (s *Server) PutTree(ctx context.Context, jobname string, files map[string][]byte) error {
-	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	cl, err := s.conn(jobname)
 	if err != nil {
 		return err
 	}
-	defer raw.Close()
-	defer cl.Close()
 	wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	if err := cl.Ping(wctx); err != nil {
@@ -434,19 +439,17 @@ func (s *Server) PutTree(ctx context.Context, jobname string, files map[string][
 // Finish asks a child's agent to shut down cleanly (exit 0), so its GitHub run concludes SUCCESS
 // instead of being cancelled. This is the preferred way to end a child that has finished its work.
 func (s *Server) Finish(ctx context.Context, jobname string) error {
-	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	cl, err := s.conn(jobname)
 	if err != nil {
 		return err
 	}
-	defer raw.Close()
-	defer cl.Close()
 	fctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	if err := cl.Shutdown(fctx); err != nil {
 		// the agent may close the socket right after replying; a read error here still means it is exiting.
 		log.Printf("orch: %s shutdown ack: %v (treating as finished)", jobname, err)
-		return nil
 	}
+	s.dropConn(jobname)
 	log.Printf("orch: %s finished cleanly (agent will exit 0)", jobname)
 	return nil
 }
@@ -459,6 +462,7 @@ func (s *Server) Cancel(jobname string) error {
 	if c == nil {
 		return fmt.Errorf("no such child: %s", jobname)
 	}
+	s.dropConn(jobname)
 	if err := cancelRun(s.cfg.Token, s.cfg.Repo, c.RunID); err != nil {
 		return err
 	}
@@ -715,6 +719,53 @@ func dial(base, job, key string) (*client.Client, *websocket.Conn, error) {
 	return client.New(ws.New(c), ""), c, nil
 }
 
+// conn returns the ONE shared operator client for a child (dialing it if absent), so concurrent
+// operations on the same jobname multiplex over a single connection instead of fighting over the
+// relay's broadcast. Callers must NOT close it; it lives until the child is finished/evicted.
+func (s *Server) conn(jobname string) (*client.Client, error) {
+	s.cconnMu.Lock()
+	defer s.cconnMu.Unlock()
+	if s.cconns == nil {
+		s.cconns = map[string]*client.Client{}
+	}
+	if cl, ok := s.cconns[jobname]; ok {
+		// liveness: a cheap ping; a dead connection is replaced below.
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := cl.Ping(pctx)
+		cancel()
+		if err == nil {
+			return cl, nil
+		}
+		if raw := s.raws[jobname]; raw != nil {
+			raw.Close()
+		}
+		cl.Close()
+		delete(s.cconns, jobname)
+		delete(s.raws, jobname)
+	}
+	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	if err != nil {
+		return nil, err
+	}
+	s.cconns[jobname] = cl
+	s.raws[jobname] = raw
+	return cl, nil
+}
+
+// dropConn closes and forgets a child's shared client (on finish/cancel/evict).
+func (s *Server) dropConn(jobname string) {
+	s.cconnMu.Lock()
+	defer s.cconnMu.Unlock()
+	if raw := s.raws[jobname]; raw != nil {
+		raw.Close()
+	}
+	if cl := s.cconns[jobname]; cl != nil {
+		cl.Close()
+	}
+	delete(s.cconns, jobname)
+	delete(s.raws, jobname)
+}
+
 var tunnelRe = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 
 func quickTunnelRetry(cfd string, port, tries int, gap time.Duration) (string, func(), error) {
@@ -908,12 +959,10 @@ func runArgvOn(ctx context.Context, cl *client.Client, timeout time.Duration, ar
 // script interpreters exist and their exact paths), then probes docker (daemon reachable), KVM
 // (/dev/kvm on linux), RAM and free disk with platform-specific argv commands.
 func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
-	cl, raw, err := dial(s.base, jobname, s.cfg.OpKey)
+	cl, err := s.conn(jobname)
 	if err != nil {
 		return nil, err
 	}
-	defer raw.Close()
-	defer cl.Close()
 
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
