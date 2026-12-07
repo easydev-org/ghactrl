@@ -926,6 +926,13 @@ type Caps struct {
 	PythonLang    string  `json:"python_lang"` // the agentkit lang name for it: "python3" or "python"
 	Node          bool    `json:"node"`
 	NodeCmd       string  `json:"node_cmd"`
+	Bash          bool    `json:"bash"`
+	BashCmd       string  `json:"bash_cmd"`
+	Pwsh          bool    `json:"pwsh"` // PowerShell 7 (pwsh) present
+	PwshCmd       string  `json:"pwsh_cmd"`
+	WinPS         bool    `json:"winps"` // Windows PowerShell (powershell.exe) present
+	WinPSCmd      string  `json:"winps_cmd"`
+	PowerShell    bool    `json:"powershell"` // pwsh OR powershell.exe
 	Docker        bool    `json:"docker"`
 	DockerVersion string  `json:"docker_version,omitempty"`
 	KVM           bool    `json:"kvm"`
@@ -989,11 +996,18 @@ func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
 			}
 		case "node":
 			c.Node, c.NodeCmd = true, it.Command
+		case "bash":
+			c.Bash, c.BashCmd = true, it.Command
+		case "pwsh":
+			c.Pwsh, c.PwshCmd = true, it.Command
+		case "powershell":
+			c.WinPS, c.WinPSCmd = true, it.Command
 		}
 	}
 	if !c.Python && pyFallback != "" {
 		c.Python, c.PythonCmd, c.PythonLang = true, pyFallback, "python"
 	}
+	c.PowerShell = c.Pwsh || c.WinPS
 
 	// docker: ask the daemon for its version, so a client-only install (or a down daemon) reads false.
 	if out, code := runArgvOn(ctx, cl, 20*time.Second, "docker", "version", "--format", "{{.Server.Version}}"); code == 0 {
