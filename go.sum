@@ -2,6 +2,8 @@ github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
 github.com/easydev-org/agentkit v0.0.8 h1:3Mx17OoLTlBpdLoVVgjj5PeouukIZY3V55YFhJEyFzg=
 github.com/easydev-org/agentkit v0.0.8/go.mod h1:p4PVeEwcwUG/PyDcwD7ufEYZCxFujLViKytcf89j08w=
+github.com/easydev-org/agentkit v0.0.9 h1:TGCFH4Wszga/PrQgC/KsX3ukTutnEK0Bf18pcGRKL2o=
+github.com/easydev-org/agentkit v0.0.9/go.mod h1:p4PVeEwcwUG/PyDcwD7ufEYZCxFujLViKytcf89j08w=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=

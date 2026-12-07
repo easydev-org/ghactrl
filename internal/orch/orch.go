@@ -269,6 +269,7 @@ type JobSpec struct {
 	Lang   string
 	Argv   []string // run this executable+args directly (no shell) - platform-portable
 	Args   []string
+	Sudo   bool     // run the job as root (sudo -E on unix)
 	Cwd    string   // working directory on the runner (relative to its root or absolute)
 	Env    []string // "K=V" extra environment for the job
 }
@@ -307,7 +308,7 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 		return nil, fmt.Errorf("ping: %w", err)
 	}
 
-	req := &agentkitpb.ExecRequest{Cwd: spec.Cwd, Env: spec.Env, Args: spec.Args}
+	req := &agentkitpb.ExecRequest{Cwd: spec.Cwd, Env: spec.Env, Args: spec.Args, Sudo: spec.Sudo}
 	switch {
 	case len(spec.Argv) > 0:
 		req.Argv = spec.Argv

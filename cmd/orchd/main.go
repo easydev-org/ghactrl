@@ -132,6 +132,7 @@ func main() {
 			Lang    string   `json:"lang"`
 			Argv    []string `json:"argv"`
 			Args    []string `json:"args"`
+			Sudo    bool     `json:"sudo"`
 			Cwd     string   `json:"cwd"`
 			Env     []string `json:"env"`
 			Timeout int      `json:"timeout"`
@@ -146,7 +147,7 @@ func main() {
 		}
 		res, err := srv.Run(r.Context(), job, orch.JobSpec{
 			Shell: body.Shell, Script: body.Script, Lang: body.Lang, Argv: body.Argv, Args: body.Args,
-			Cwd: body.Cwd, Env: body.Env,
+			Sudo: body.Sudo, Cwd: body.Cwd, Env: body.Env,
 		}, time.Duration(to)*time.Second)
 		if err != nil {
 			writeJSON(w, 200, map[string]any{"error": err.Error(), "result": res})
