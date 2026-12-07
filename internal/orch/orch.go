@@ -932,6 +932,8 @@ type Caps struct {
 	PwshCmd       string  `json:"pwsh_cmd"`
 	WinPS         bool    `json:"winps"` // Windows PowerShell (powershell.exe) present
 	WinPSCmd      string  `json:"winps_cmd"`
+	CMD           bool    `json:"cmd"` // Windows cmd.exe (for kind=cmd .bat scripts)
+	CMDCmd        string  `json:"cmd_cmd"`
 	PowerShell    bool    `json:"powershell"` // pwsh OR powershell.exe
 	Docker        bool    `json:"docker"`
 	DockerVersion string  `json:"docker_version,omitempty"`
@@ -1002,6 +1004,8 @@ func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
 			c.Pwsh, c.PwshCmd = true, it.Command
 		case "powershell":
 			c.WinPS, c.WinPSCmd = true, it.Command
+		case "cmd":
+			c.CMD, c.CMDCmd = true, it.Command
 		}
 	}
 	if !c.Python && pyFallback != "" {
