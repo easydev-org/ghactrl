@@ -930,17 +930,8 @@ type Caps struct {
 	DockerVersion string  `json:"docker_version,omitempty"`
 	KVM           bool    `json:"kvm"`
 	MemGB         float64 `json:"mem_gb"`
-	DiskGB        float64 `json:"disk_gb"`                // free on the ROOT filesystem (always present)
-	ScratchPath   string  `json:"scratch_path,omitempty"` // a SECOND disk if one exists (/mnt or D:), else ""
-	ScratchGB     float64 `json:"scratch_gb,omitempty"`   // free on that second disk (0 when none)
-	Disks         []Disk  `json:"disks,omitempty"`        // every filesystem seen, for diagnostics
+	DiskGB        float64 `json:"disk_gb"` // free on the DEFAULT workspace drive (D: on Windows, / elsewhere)
 	Error         string  `json:"error,omitempty"`
-}
-
-// Disk is one filesystem as reported by the runner, for diagnostics and for picking a scratch disk.
-type Disk struct {
-	Path  string  `json:"path"`
-	Avail float64 `json:"avail_gb"`
 }
 
 // runArgvOn runs an argv job on the child and returns its combined output and exit code. No shell, so
@@ -1021,82 +1012,30 @@ func (s *Server) ProbeCaps(ctx context.Context, jobname string) (*Caps, error) {
 			"awk '/MemTotal/{print $2*1024}' /proc/meminfo"); code == 0 {
 			c.MemGB = parseBytesToGB(out)
 		}
-		c.Disks, c.DiskGB, c.ScratchPath, c.ScratchGB = probeDisksLinux(ctx, cl)
+		// disk free on the DEFAULT working directory (the workspace lives here; no second disk to pick).
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "."); code == 0 {
+			c.DiskGB = parseDfKbAvailGB(out)
+		}
 	case "darwin":
 		if out, code := runArgvOn(ctx, cl, 10*time.Second, "sysctl", "-n", "hw.memsize"); code == 0 {
 			c.MemGB = parseBytesToGB(out)
 		}
-		if out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "/"); code == 0 {
+		if out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "."); code == 0 {
 			c.DiskGB = parseDfKbAvailGB(out)
-			c.Disks = []Disk{{Path: "/", Avail: c.DiskGB}}
 		}
 	case "windows":
 		if out, code := runArgvOn(ctx, cl, 20*time.Second, "powershell", "-NoProfile", "-Command",
 			"[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1)"); code == 0 {
 			c.MemGB = parseFloatGB(out)
 		}
+		// free on the DEFAULT workspace drive (on Windows this is D:\, the fast/large drive - it IS the
+		// working directory, so we just measure where we actually write; no second-disk logic at all).
 		if out, code := runArgvOn(ctx, cl, 20*time.Second, "powershell", "-NoProfile", "-Command",
-			"[math]::Round((Get-PSDrive C).Free/1GB,1)"); code == 0 {
+			"$d=(Get-Location).Drive.Name; [math]::Round((Get-PSDrive $d).Free/1GB,1)"); code == 0 {
 			c.DiskGB = parseFloatGB(out)
-			c.Disks = append(c.Disks, Disk{Path: "C:\\", Avail: c.DiskGB})
-		}
-		// D: is the second (bigger, faster) drive when the image provides it (windows-2022, and 2025 after
-		// it was restored on 2025-08-18); it is absent on some images, so treat it as optional scratch.
-		if out, code := runArgvOn(ctx, cl, 20*time.Second, "powershell", "-NoProfile", "-Command",
-			"if (Get-PSDrive D -ErrorAction SilentlyContinue) { [math]::Round((Get-PSDrive D).Free/1GB,1) }"); code == 0 {
-			if g := parseFloatGB(out); g > 0 {
-				c.ScratchPath, c.ScratchGB = "D:\\", g
-				c.Disks = append(c.Disks, Disk{Path: "D:\\", Avail: g})
-			}
 		}
 	}
 	return c, nil
-}
-
-// probeDisksLinux lists the non-tmpfs filesystems (df -Pk -x tmpfs -x devtmpfs) and picks the ROOT
-// (/), plus a SECOND disk when present: prefer /mnt, else any non-root mount with the most free. This
-// is the "sometimes there is a /mnt big disk, sometimes not" reality of ubuntu-latest.
-func probeDisksLinux(ctx context.Context, cl *client.Client) (disks []Disk, rootGB float64, scratchPath string, scratchGB float64) {
-	out, code := runArgvOn(ctx, cl, 10*time.Second, "df", "-Pk", "-x", "tmpfs", "-x", "devtmpfs", "-x", "overlay")
-	if code != 0 {
-		return nil, 0, "", 0
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	for i, ln := range lines {
-		if i == 0 {
-			continue // header: Filesystem 1024-blocks Used Available Capacity Mounted-on
-		}
-		f := strings.Fields(ln)
-		if len(f) < 6 {
-			continue
-		}
-		kb, err := strconv.ParseFloat(f[3], 64)
-		if err != nil {
-			continue
-		}
-		mount := f[5]
-		gb := float64(int(kb/1024/1024*10)) / 10
-		disks = append(disks, Disk{Path: mount, Avail: gb})
-		if mount == "/" {
-			rootGB = gb
-		}
-	}
-	for _, d := range disks {
-		if d.Path == "/mnt" && d.Avail > 1 {
-			return disks, rootGB, d.Path, d.Avail
-		}
-	}
-	best := ""
-	var bestGB float64
-	for _, d := range disks {
-		if d.Path == "/" || strings.HasPrefix(d.Path, "/boot") || strings.HasPrefix(d.Path, "/snap") {
-			continue
-		}
-		if d.Avail > bestGB && d.Avail >= 2 {
-			best, bestGB = d.Path, d.Avail
-		}
-	}
-	return disks, rootGB, best, bestGB
 }
 
 func parseBytesToGB(s string) float64 {
