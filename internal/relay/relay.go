@@ -183,7 +183,11 @@ func (p *peer) writePump() {
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 			return
 		case msg := <-p.send:
-			_ = p.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
+			// 60s, not 20s: with many operators/jobs multiplexed through one Cloudflare tunnel a
+			// single write can stall far longer than 20s under load; a 20s deadline closed the
+			// control channel and forced a reconnect mid-job. The reliable path already bounds a
+			// genuinely dead peer via enqueue's own stall timeout.
+			_ = p.conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
 			if err := p.conn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
 				return
 			}

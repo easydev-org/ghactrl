@@ -363,8 +363,13 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 func followResumable(ctx context.Context, id string, cl *client.Client, printed *int64,
 	emit func(string), reconnect func() (*client.Client, error)) (*agentkitpb.JobInfo, error) {
 	const (
-		tick     = 100 * time.Millisecond
-		maxDown  = 8 * time.Minute // give up only if the agent is unreachable this long
+		// 250ms, not 100ms: every tick is one Job(since) round-trip multiplexed through the relay's
+		// single Cloudflare tunnel. 9 guests polling at 100ms = 90 req/s saturated the tunnel and made
+		// operators reconnect every ~30s; 250ms is still live enough and leaves headroom for parallel runs.
+		tick = 250 * time.Millisecond
+		// 20 minutes: a slow apt/nix install can stall the agent's replies; the job is still running on
+		// the agent, so give it far longer than 8 minutes before declaring it unreachable.
+		maxDown  = 20 * time.Minute
 		retryGap = time.Second
 	)
 	t := time.NewTicker(tick)
