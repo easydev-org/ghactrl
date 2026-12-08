@@ -375,7 +375,16 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 // OutputBytes > printed; we loop (still wait=true, instant once done) from the new offset until drained.
 func followResumable(ctx context.Context, id string, cl *client.Client, printed *int64,
 	emit func(string), reconnect func() (*client.Client, error)) (*agentkitpb.JobInfo, error) {
-	const maxDown = 20 * time.Minute
+	const (
+		maxDown = 20 * time.Minute
+		// A job with no output for a long time (apt/nix install) makes the operator<->relay<->agent
+		// WebSockets IDLE, and an idle WebSocket through Cloudflare/NAT is torn down (measured:
+		// 'Remote end closed connection without response' on debian's ~10-min apt). A WebSocket-level
+		// ping is not enough (Cloudflare may not treat it as tunnel activity), so we send a real
+		// agentkit PING over the data channel every keepAlive - a cheap request/response that crosses
+		// all three hops. It also doubles as liveness: if it fails, we reconnect+resume.
+		keepAlive = 25 * time.Second
+	)
 	var downSince time.Time
 	for {
 		if cerr := ctx.Err(); cerr != nil {
@@ -399,18 +408,54 @@ func followResumable(ctx context.Context, id string, cl *client.Client, printed 
 			}
 			cl = ncl
 		}
-		// BLOCK until the job exits (or the ws drops / ctx fires). A live ws stays open for the whole
-		// job; a dead one errors immediately and we reconnect+resume. No artificial short timeout, no tick.
-		info, err := cl.Job(ctx, id, *printed, true)
-		if err != nil {
+
+		// Wait for the job in the BACKGROUND while we send keepalive PINGs on the same connection.
+		type jobRes struct {
+			info *agentkitpb.JobInfo
+			err  error
+		}
+		done := make(chan jobRes, 1)
+		jctx, jcancel := context.WithCancel(ctx)
+		go func(c *client.Client) {
+			info, err := c.Job(jctx, id, *printed, true)
+			done <- jobRes{info, err}
+		}(cl)
+
+		var res jobRes
+		var alive bool
+	waitLoop:
+		for {
+			select {
+			case res = <-done:
+				alive = true
+				break waitLoop
+			case <-ctx.Done():
+				jcancel()
+				return nil, ctx.Err()
+			case <-time.After(keepAlive):
+				// App-level heartbeat: keeps every hop's ws busy AND proves the agent is still there.
+				pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+				perr := cl.Ping(pctx)
+				pcancel()
+				if perr != nil {
+					jcancel()
+					res = jobRes{err: perr}
+					alive = false
+					break waitLoop
+				}
+			}
+		}
+		jcancel()
+
+		if res.err != nil || !alive {
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr // the run deadline / cancellation - a transport error, not this
+				return nil, cerr
 			}
 			if downSince.IsZero() {
 				downSince = time.Now()
 			}
 			if time.Since(downSince) > maxDown {
-				return nil, fmt.Errorf("job %s: agent unreachable for %s: %w", id, maxDown, err)
+				return nil, fmt.Errorf("job %s: agent unreachable for %s: %w", id, maxDown, res.err)
 			}
 			cl = nil
 			select {
@@ -420,6 +465,8 @@ func followResumable(ctx context.Context, id string, cl *client.Client, printed 
 			}
 			continue
 		}
+
+		info := res.info
 		downSince = time.Time{}
 		if info.Output != "" {
 			emit(info.Output)
