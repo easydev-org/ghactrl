@@ -144,28 +144,45 @@ func (st *store) identityFor(jobname string) (user, bool) {
 // ---- websocket plumbing -----------------------------------------------------------------
 //
 // peer is one WebSocket with a single writer goroutine, so the two directions never interleave a
-// partial write on the socket. enqueue never blocks: a slow peer that fills its buffer is dropped
-// rather than allowed to stall the pump (the safe failure for a control channel).
+// partial write on the socket.
+//
+// TWO delivery policies, and the distinction matters for the operator channel:
+//
+//   - RELIABLE (operators): NEVER drop a frame because of a momentary write stall. A 100ms poll
+//     stream produces ~6600 frames over an 11-minute job; the old "drop when the 256-slot buffer is
+//     full" rule disconnected the operator control channel the instant a single Cloudflare write
+//     hiccuped, which is exactly what made long jobs fail on an exit-0 build. A reliable peer gets a
+//     big buffer and, if that also fills, applies BACKPRESSURE (blocks the sender up to 60s) so the
+//     agent's reply stream pauses briefly instead of the control channel dying. It is only torn down
+//     after a full minute of the reader not draining anything - a truly dead peer.
+//
+//   - BEST-EFFORT (agent/proxy data): drop-and-close when full. That is still the right failure for a
+//     bulk data bridge, where a stuck peer must not stall everything behind it.
 
 type peer struct {
-	conn *websocket.Conn
-	send chan []byte
-	once sync.Once
+	conn     *websocket.Conn
+	send     chan []byte
+	done     chan struct{}
+	once     sync.Once
+	reliable bool
 }
 
-func (p *peer) close() { p.once.Do(func() { close(p.send); _ = p.conn.Close() }) }
+func newPeer(conn *websocket.Conn, cap int, reliable bool) *peer {
+	return &peer{conn: conn, send: make(chan []byte, cap), done: make(chan struct{}), reliable: reliable}
+}
+
+func (p *peer) close() { p.once.Do(func() { close(p.done); _ = p.conn.Close() }) }
 
 func (p *peer) writePump() {
 	ping := time.NewTicker(20 * time.Second)
 	defer func() { ping.Stop(); p.close() }()
 	for {
 		select {
-		case msg, ok := <-p.send:
-			if !ok {
-				_ = p.conn.WriteMessage(websocket.CloseMessage,
-					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-				return
-			}
+		case <-p.done:
+			_ = p.conn.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+			return
+		case msg := <-p.send:
 			_ = p.conn.SetWriteDeadline(time.Now().Add(20 * time.Second))
 			if err := p.conn.WriteMessage(websocket.BinaryMessage, msg); err != nil {
 				return
@@ -178,7 +195,25 @@ func (p *peer) writePump() {
 		}
 	}
 }
+
 func (p *peer) enqueue(b []byte) {
+	// Never send on a dead peer (avoids the send-on-closed-channel panic the old design risked).
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	if p.reliable {
+		// Backpressure, not drop: block up to 60s for room, then give up on a truly stuck peer.
+		select {
+		case p.send <- b:
+		case <-p.done:
+		case <-time.After(60 * time.Second):
+			log.Printf("relay: reliable peer stalled for 60s; closing")
+			p.close()
+		}
+		return
+	}
 	select {
 	case p.send <- b:
 	default:
@@ -394,7 +429,9 @@ func (r *relay) serveAgent(w http.ResponseWriter, req *http.Request, name, inst,
 	}
 	defer r.release(ip)
 
-	p := &peer{conn: conn, send: make(chan []byte, 256)}
+	// The agent control channel carries the operator's job-poll requests; dropping it also kills a
+	// running job, so it is RELIABLE too (backpressure, not drop).
+	p := newPeer(conn, 8192, true)
 	go p.writePump()
 
 	j := r.job(name)
@@ -446,7 +483,9 @@ func (r *relay) serveOperator(w http.ResponseWriter, req *http.Request, name, ip
 	}
 	defer r.release(ip)
 
-	p := &peer{conn: conn, send: make(chan []byte, 256)}
+	// RELIABLE, large buffer (see peer doc): the operator carries a 100ms job-poll stream, so it must
+	// not be dropped on a momentary write stall. 8192 frames ≈ 13 minutes of polling headroom.
+	p := newPeer(conn, 8192, true)
 	go p.writePump()
 
 	j := r.job(name)
@@ -487,7 +526,7 @@ func (r *relay) serveProxy(w http.ResponseWriter, req *http.Request, name, ip st
 	}
 	defer r.release(ip)
 
-	p := &peer{conn: conn, send: make(chan []byte, 256)}
+	p := newPeer(conn, 256, false) // bulk HTTP bridge: drop a stalled peer rather than stall the relay
 	go p.writePump()
 
 	j := r.job(name)
@@ -548,7 +587,7 @@ func (r *relay) serveProxyOperator(w http.ResponseWriter, req *http.Request, nam
 		return
 	}
 	defer r.release(ip)
-	p := &peer{conn: conn, send: make(chan []byte, 16)}
+	p := newPeer(conn, 64, true) // operator proxy-target channel: low volume, keep it reliable
 	go p.writePump()
 	defer p.close()
 

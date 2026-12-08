@@ -295,6 +295,18 @@ type ArtifactInfo struct {
 }
 
 // Run sends one job to a child's agent and waits for it, collecting any declared artifacts.
+//
+// It reads the job with a RESUME-ON-DISCONNECT follow: `Job(since)` is idempotent on a byte offset, so
+// if the shared operator connection drops mid-job we reconnect (replacing the cached client) and
+// continue FROM THAT OFFSET instead of failing the job. This is what makes long jobs (a ~11-minute
+// prepare build) survive a relay/Cloudflare hiccup: the old code let a liveness Ping on the shared
+// client close it under the running Follow, so a job that had actually exited 0 was reported as "use of
+// closed network connection".
+//
+// The SINGLE-SHARED-CONNECTION invariant is kept deliberately: the relay broadcasts every agent reply
+// to all operators of a jobname, and agentkit request ids are per-client, so TWO concurrent operator
+// connections would cross wires. `s.conn` always hands back the one cached client (redialing in place
+// when it is dead), so there is never more than one live operator connection per jobname.
 func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout time.Duration) (*JobResult, error) {
 	cl, err := s.conn(jobname)
 	if err != nil {
@@ -322,44 +334,100 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 	}
 
 	var lines []string
-	j, err := cl.Follow(runCtx, id, func(chunk string) {
+	appendChunk := func(chunk string) {
 		for _, ln := range strings.Split(strings.TrimRight(chunk, "\n"), "\n") {
 			lines = append(lines, ln)
 		}
-	})
-	// CONNECTION BOUNDARY: when a shared operator connection is torn down right as the job ends, the
-	// Follow read can fail even though the job exited 0. Try ONE final non-blocking read of the job's
-	// state on the SAME connection (no drop/redial - closing the shared conn mid-flight causes more
-	// failures). Only if THAT also fails do we report the error.
+	}
+	var printed int64
+	j, err := followResumable(runCtx, id, cl, &printed, appendChunk,
+		func() (*client.Client, error) {
+			// A dead shared connection is replaced in place by s.conn (it pings, closes a dead one, and
+			// redials). The single-connection invariant is preserved.
+			s.dropConn(jobname)
+			return s.conn(jobname)
+		})
 	if err != nil {
-		// use the (health-checked) shared client: if the conn died, s.conn redials a fresh one. Safe
-		// here because Follow has returned (nothing else is reading on the old conn).
-		fcl := cl
-		if ncl, cerr := s.conn(jobname); cerr == nil {
-			fcl = ncl
-		}
-		waitCtx, wc := context.WithTimeout(context.Background(), 20*time.Second)
-		finalJ, ferr := fcl.Job(waitCtx, id, 0, true)
-		wc()
-		if ferr == nil && finalJ != nil && finalJ.State != "running" {
-			lines = nil
-			for _, ln := range strings.Split(strings.TrimRight(finalJ.Output, "\n"), "\n") {
-				if ln != "" {
-					lines = append(lines, ln)
-				}
-			}
-			res := &JobResult{JobID: id, Output: lines, Exit: int(finalJ.Exit)}
-			return s.finishResult(res, lines, jobname, finalJ)
-		}
+		return &JobResult{JobID: id, Output: lines}, err
 	}
 	res := &JobResult{JobID: id, Output: lines}
 	if j != nil {
 		res.Exit = int(j.Exit)
 	}
-	if err != nil {
-		return res, err
-	}
 	return s.finishResult(res, lines, jobname, j)
+}
+
+// followResumable polls a job with `Job(since)` until it is no longer running. When a poll fails with a
+// transport error it gets a fresh client (via reconnect) and RESUMES from the stored byte offset, so a
+// dropped connection does not lose output or fail the job. It returns the final JobInfo.
+func followResumable(ctx context.Context, id string, cl *client.Client, printed *int64,
+	emit func(string), reconnect func() (*client.Client, error)) (*agentkitpb.JobInfo, error) {
+	const (
+		tick     = 100 * time.Millisecond
+		maxDown  = 8 * time.Minute // give up only if the agent is unreachable this long
+		retryGap = time.Second
+	)
+	t := time.NewTicker(tick)
+	defer t.Stop()
+
+	var downSince time.Time
+	for {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if cl == nil {
+			ncl, derr := reconnect()
+			if derr != nil {
+				if downSince.IsZero() {
+					downSince = time.Now()
+				}
+				if time.Since(downSince) > maxDown {
+					return nil, fmt.Errorf("job %s: agent unreachable: %w", id, derr)
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(retryGap):
+				}
+				continue
+			}
+			cl = ncl
+		}
+		// One poll from the current offset. Bound it so a half-dead socket cannot wedge us forever.
+		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		info, err := cl.Job(pctx, id, *printed, false)
+		cancel()
+		if err != nil {
+			// Transport trouble: drop this client and RESUME from the same offset on a fresh one.
+			if downSince.IsZero() {
+				downSince = time.Now()
+			}
+			if time.Since(downSince) > maxDown {
+				return nil, fmt.Errorf("job %s: agent unreachable for %s: %w", id, maxDown, err)
+			}
+			cl = nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(retryGap):
+			}
+			continue
+		}
+		// Healthy poll: clear the downtime clock.
+		downSince = time.Time{}
+		if info.Output != "" {
+			emit(info.Output)
+			*printed += int64(len(info.Output))
+		}
+		if info.State != "running" {
+			return info, nil
+		}
+		select {
+		case <-ctx.Done():
+			return info, ctx.Err()
+		case <-t.C:
+		}
+	}
 }
 
 // finishResult builds the final JobResult: parse RESULT:/stage:/uploaded: lines and collect small
