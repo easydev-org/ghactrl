@@ -280,6 +280,51 @@ ghactrl-cli task logs --job myjob --id j1
 
 ---
 
+## 9a. 沙箱与 `debug=true`（驻留型 runner）
+
+**沙箱** = 一个你保留下来、标记为 `idle` 的普通控制台 runner —— 任意托管 OS/arch 的一次性机器，随时可操控：
+
+```sh
+# 一条命令：派发一个驻留 runner、等 agent 上线、标记 idle、打印 jobname
+ghactrl-cli sandbox --os linux/amd64 --target mysite      # 或 --repo R --workflow W
+# -> 打印 jobname（同时输出到 stdout，故：j=$(ghactrl-cli sandbox --os macos/arm64 ...)）
+
+ghactrl-cli run --job <jobname> --line "sw_vers; uname -a"  # 操控它 —— 无需 attach
+ghactrl-cli task ls --job <jobname>
+ghactrl-cli ps                                               # 所有在线 runner + 状态
+```
+
+`--os` 接受 `linux/amd64`（ubuntu）、`linux/arm64`、`windows/amd64`、`windows/arm64`、`macos/arm64`、
+`macos/amd64`，或任意自托管标签。`--runtime 秒` 限定驻留时长。
+
+`ghactrl-cli ps` 显示 relay 注册表里每个在线 runner 的**状态机**：
+
+| 状态 | 含义 |
+|---|---|
+| `running` | agent 已连（可能有 task 在跑） |
+| `idle` | agent 已连但**没有 task 在跑** —— 沙箱，或 debug 保留的失败现场 |
+| *（不存在）* | runner 已断开（= stopped） |
+
+每条命令都自行拨号到 agent —— **没有 `attach`**；直接 `run --job … --line …`。
+
+**`debug=true`**：dispatch 你的 `ci` 时置 debug，则**失败**的 task 其 runner 会保留为 `idle`（成功的 task
+仍正常结束并清理）。随后进现场排查：
+
+```yaml
+# ci.yml 的 `with:`（或 workflow_dispatch 输入）
+      debug: true
+```
+
+```sh
+ghactrl-cli ps                      # 失败的 runner 显示 state=idle
+ghactrl-cli run --job <jobname> --line "cat /tmp/build.log | tail -50"
+```
+
+（debug 保留的 runner 仅在用**共享 relay**（`relay: wss://…`）时才能存活；quick-tunnel 模式下编排器的
+隧道随 run 结束而消失。）
+
+---
+
 ## 10. 排错
 
 | 现象 | 原因 / 修复 |
@@ -308,6 +353,8 @@ operator --job J [--exec L] [--setproxy TARGET] [--server S]
 run --job J --line L [--lang LANG --file F] [--env K=V ...] [--cwd D] [--wait] [--server S]
 task ls|get|kill|logs --job J [--id ID] [--server S]
 task watch --job <prefix> [--server S]        # 整条编排的实时表：所有子 runner 及其 job（需共享 relay）
+sandbox --os linux/amd64 [--target T] [--runtime SEC]   # 派发一个驻留 idle runner；打印 jobname
+ps                                             # 在线 runner 及状态（running|idle）
 ```
 
 每个 flag 都会在当次运行中覆盖配置文件。

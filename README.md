@@ -285,6 +285,52 @@ Full command list is at the bottom of this file.
 
 ---
 
+## 9a. Sandboxes and `debug=true` (lingering runners)
+
+A **sandbox** is an ordinary console runner you keep alive and mark `idle` — a throwaway machine of any
+hosted OS/arch you can drive anytime:
+
+```sh
+# one command: dispatch a lingering runner, wait for the agent, mark it idle, print its jobname
+ghactrl-cli sandbox --os linux/amd64 --target mysite      # or --repo R --workflow W
+# -> prints the jobname (also on stdout, so: j=$(ghactrl-cli sandbox --os macos/arm64 ...))
+
+ghactrl-cli run --job <jobname> --line "sw_vers; uname -a"  # drive it — no attach needed
+ghactrl-cli task ls --job <jobname>                          # list its tasks
+ghactrl-cli ps                                               # all connected runners + state
+```
+
+`--os` accepts `linux/amd64` (ubuntu), `linux/arm64`, `windows/amd64`, `windows/arm64`, `macos/arm64`,
+`macos/amd64`, or any self-hosted label. `--runtime SECONDS` bounds how long it lingers.
+
+`ghactrl-cli ps` shows the relay registry's **state machine** per connected runner:
+
+| state | meaning |
+|---|---|
+| `running` | an agent is attached (a task may be running) |
+| `idle` | an agent is attached but NO task is running — a sandbox, or a debug-held failure |
+| *(absent)* | the runner disconnected (= stopped) |
+
+Every command dials the agent on its own — there is **no `attach`**; just `run --job … --line …`.
+
+**`debug=true`** on a dispatch of your `ci` workflow keeps the runner of a **FAILED** task alive and
+`idle` (a task that *succeeds* still finishes and is cleaned up). Then inspect the live machine:
+
+```yaml
+# in ci.yml's `with:` (or the workflow_dispatch input)
+      debug: true
+```
+
+```sh
+ghactrl-cli ps                      # the failed runner shows state=idle
+ghactrl-cli run --job <jobname> --line "cat /tmp/build.log | tail -50"
+```
+
+(Debug-held runners survive only when the run uses a **shared relay** — `relay: wss://…`; in quick-tunnel
+mode the orchestrator's tunnel dies with the run.)
+
+---
+
 ## 10. Troubleshooting
 
 | symptom | cause / fix |
@@ -313,6 +359,8 @@ operator --job J [--exec L] [--setproxy TARGET] [--server S]
 run --job J --line L [--lang LANG --file F] [--env K=V ...] [--cwd D] [--wait] [--server S]
 task ls|get|kill|logs --job J [--id ID] [--server S]
 task watch --job <prefix> [--server S]        # live table of child runners + their jobs (shared relay)
+sandbox --os linux/amd64 [--target T] [--runtime SEC]   # dispatch a lingering idle runner; prints jobname
+ps                                             # connected runners + state (running|idle)
 ```
 
 Every flag overrides the config file for that one run.
