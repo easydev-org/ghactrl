@@ -18,14 +18,14 @@ AGENT_PLATFORMS  ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/am
 SERVER_PLATFORMS ?= linux/amd64 linux/arm64
 CLI_PLATFORMS    ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64
 
-.PHONY: all proto build build-agent build-server build-cli clean
+.PHONY: all proto build build-agent build-server build-cli build-orch build-orchd clean
 all: build
 
 # regenerate the protobuf Go code (build does NOT need protoc: gen/ is committed)
 proto:
 	protoc --go_out=. --go_opt=module=github.com/easydev-org/ghactrl protocol/ghactrl.proto
 
-build: build-server build-agent build-cli build-orch
+build: build-server build-agent build-cli build-orch build-orchd
 
 build-agent:
 	@mkdir -p $(OUT)
@@ -62,6 +62,17 @@ build-orch:
 	  echo "  ghactrl-orch-$$os-$$arch"; \
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build $(GOFLAGS) \
 	    -o $(OUT)/ghactrl-orch-$$os-$$arch ./cmd/orch || exit 1; \
+	done
+
+# orchd is the LONG-LIVED orchestration daemon (control API) that orchestrate.yml downloads as a
+# prebuilt binary instead of compiling ghactrl from source on every CI run.
+build-orchd:
+	@mkdir -p $(OUT)
+	@for p in $(SERVER_PLATFORMS); do \
+	  os=$${p%/*}; arch=$${p#*/}; \
+	  echo "  ghactrl-orchd-$$os-$$arch"; \
+	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build $(GOFLAGS) \
+	    -o $(OUT)/ghactrl-orchd-$$os-$$arch ./cmd/orchd || exit 1; \
 	done
 
 clean:
