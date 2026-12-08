@@ -332,8 +332,14 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 	// state on the SAME connection (no drop/redial - closing the shared conn mid-flight causes more
 	// failures). Only if THAT also fails do we report the error.
 	if err != nil {
+		// use the (health-checked) shared client: if the conn died, s.conn redials a fresh one. Safe
+		// here because Follow has returned (nothing else is reading on the old conn).
+		fcl := cl
+		if ncl, cerr := s.conn(jobname); cerr == nil {
+			fcl = ncl
+		}
 		waitCtx, wc := context.WithTimeout(context.Background(), 20*time.Second)
-		finalJ, ferr := cl.Job(waitCtx, id, 0, true)
+		finalJ, ferr := fcl.Job(waitCtx, id, 0, true)
 		wc()
 		if ferr == nil && finalJ != nil && finalJ.State != "running" {
 			lines = nil
