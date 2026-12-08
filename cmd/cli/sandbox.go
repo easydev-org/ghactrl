@@ -110,6 +110,7 @@ func cmdSandbox(cfg *config.Config, args []string) {
 	user := fs.String("user", "", "registered display name")
 	jobname := fs.String("job", "", "explicit jobname (default: auto)")
 	wait := fs.Duration("wait", 8*time.Minute, "how long to wait for the agent to come online")
+	runtime := fs.String("runtime", "7200", "max-runtime seconds for the sandbox runner (console-child input)")
 	fs.Parse(args)
 
 	srv := pick(*server, cfg.Server)
@@ -139,7 +140,7 @@ func cmdSandbox(cfg *config.Config, args []string) {
 		job = newJobname("sbx", *osArg)
 	}
 	fmt.Fprintf(os.Stderr, "sandbox: dispatching %s on %q as job %q\n", rp, label, job)
-	if err := dispatchRunner(cfg, srv, tok, rp, wf, rf, label, job, u, nil); err != nil {
+	if err := dispatchRunner(cfg, srv, tok, rp, wf, rf, label, job, u, map[string]string{"max-runtime": *runtime}); err != nil {
 		fmt.Fprintln(os.Stderr, "dispatch:", err)
 		os.Exit(1)
 	}
