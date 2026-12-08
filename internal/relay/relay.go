@@ -244,6 +244,12 @@ type job struct {
 	email     string
 	avatar    string
 	pending   map[string]chan *pb.HttpResp
+	// state is the runner's lifecycle as recorded by the relay registry:
+	//   "running" (default: an agent is attached and a task may be running)
+	//   "idle"    (agent attached but NO task is running - a debug-held or sandbox runner the
+	//              user may drive, or a debug=true runner whose task FAILED and was kept alive)
+	// There is no "stopped" entry here: a disconnected agent is removed from the registry entirely.
+	state string
 }
 
 func (j *job) addOperator(p *peer) {
@@ -335,7 +341,7 @@ func (r *relay) job(name string) *job {
 	defer r.mu.Unlock()
 	j := r.jobs[name]
 	if j == nil {
-		j = &job{pending: map[string]chan *pb.HttpResp{}, proxyAck: map[string]chan *pb.ProxyAck{}, operators: map[*peer]struct{}{}}
+		j = &job{pending: map[string]chan *pb.HttpResp{}, proxyAck: map[string]chan *pb.ProxyAck{}, operators: map[*peer]struct{}{}, state: "running"}
 		r.jobs[name] = j
 	}
 	return j
@@ -1071,6 +1077,7 @@ func (r *relay) handleAgents(w http.ResponseWriter, req *http.Request) {
 		Label   string `json:"label"`
 		Who     string `json:"who"`
 		Email   string `json:"email"`
+		State   string `json:"state"`
 	}
 	r.mu.Lock()
 	jobs := make([]*job, 0, len(r.jobs))
@@ -1085,11 +1092,56 @@ func (r *relay) handleAgents(w http.ResponseWriter, req *http.Request) {
 	for i, j := range jobs {
 		j.mu.Lock()
 		if j.agent != nil {
-			out = append(out, agentView{Jobname: names[i], Label: j.label, Who: j.who, Email: j.email})
+			st := j.state
+			if st == "" {
+				st = "running"
+			}
+			out = append(out, agentView{Jobname: names[i], Label: j.label, Who: j.who, Email: j.email, State: st})
 		}
 		j.mu.Unlock()
 	}
 	writeJSON(w, 200, map[string]any{"agents": out})
+}
+
+// handleState sets a connected runner's registry state ("running" | "idle"). Used by:
+//   - `ghactrl-cli sandbox`: dispatch a lingering runner, then mark it idle so `ps` shows it,
+//   - a debug=true orchestration: a task that FAILED is kept alive and marked idle for inspection.
+//
+// Only an ONLINE agent's job can be marked; an unknown/stopped jobname is 404.
+func (r *relay) handleState(w http.ResponseWriter, req *http.Request) {
+	if !r.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
+	var in struct {
+		Jobname string `json:"jobname"`
+		State   string `json:"state"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+		http.Error(w, "bad json: "+err.Error(), 400)
+		return
+	}
+	if in.State != "running" && in.State != "idle" {
+		http.Error(w, "state must be running or idle", 400)
+		return
+	}
+	r.mu.Lock()
+	j := r.jobs[in.Jobname]
+	r.mu.Unlock()
+	if j == nil {
+		http.Error(w, "no such job", http.StatusNotFound)
+		return
+	}
+	j.mu.Lock()
+	online := j.agent != nil
+	j.state = in.State
+	j.mu.Unlock()
+	if !online {
+		http.Error(w, "job has no agent online", http.StatusConflict)
+		return
+	}
+	log.Printf("relay: state[%s] = %s", in.Jobname, in.State)
+	writeJSON(w, 200, map[string]any{"jobname": in.Jobname, "state": in.State})
 }
 
 func (r *relay) handleInfo(w http.ResponseWriter, _ *http.Request) {
@@ -1223,6 +1275,7 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/info", rl.handleInfo)
 	mux.HandleFunc("/ident", rl.handleIdent)
 	mux.HandleFunc("/agents", rl.handleAgents)
+	mux.HandleFunc("/state", rl.handleState)
 	mux.HandleFunc("/lease", rl.handleLease)
 	mux.HandleFunc("/probe/workflow", rl.handleProbeWorkflow)
 	mux.HandleFunc("/probe/jobs", rl.handleProbeJobs)

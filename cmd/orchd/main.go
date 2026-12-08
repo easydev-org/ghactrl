@@ -186,6 +186,21 @@ func main() {
 		}
 		writeJSON(w, 200, map[string]any{"finished": job})
 	})
+	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Jobname string `json:"jobname"`
+			State   string `json:"state"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json: "+err.Error(), 400)
+			return
+		}
+		if err := srv.SetState(body.Jobname, body.State); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"jobname": body.Jobname, "state": body.State})
+	})
 	mux.HandleFunc("/cancel", func(w http.ResponseWriter, r *http.Request) {
 		if err := srv.Cancel(r.URL.Query().Get("jobname")); err != nil {
 			http.Error(w, err.Error(), 500)

@@ -47,6 +47,10 @@ func main() {
 		cmdRun(cfg, os.Args[2:])
 	case "task":
 		cmdTask(cfg, os.Args[2:])
+	case "sandbox":
+		cmdSandbox(cfg, os.Args[2:])
+	case "ps":
+		cmdPs(cfg, os.Args[2:])
 	case "install-workflow":
 		cmdInstallWorkflow(os.Args[2:])
 	default:
@@ -67,6 +71,8 @@ func usage() {
   run --job J --line L [--cwd D] [--wait]        start a task; print its id (async)
   task ls|get|kill|logs --job J [--id ID]        inspect/stop a task by id
   task watch --job PREFIX                        live view of a whole orch run (all child runners)
+  sandbox --os linux/amd64 [--target T]          dispatch a lingering runner (state=idle); prints jobname
+  ps                                             list connected runners + state (running|idle)
   install-workflow [--dir REPO] [--name console.yml] [--force]   write the console workflow into a repo
 
 Every flag overrides the config file (~/.config/ghactrl/config).`)

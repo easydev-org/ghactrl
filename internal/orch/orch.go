@@ -6,6 +6,7 @@
 package orch
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -699,12 +700,35 @@ func (s *Server) Agents() ([]Agent, error) {
 	return out.Agents, nil
 }
 
+// SetState sets a connected runner's registry state ("running" | "idle") in the relay, so `ghactrl-cli
+// ps` and debug-held runners are visible. Used for both `sandbox` and `debug=true` failures.
+func (s *Server) SetState(jobname, state string) error {
+	body, _ := json.Marshal(map[string]string{"jobname": jobname, "state": state})
+	u := s.base + "/state"
+	req, _ := http.NewRequest("POST", u, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if s.cfg.OpKey != "" {
+		req.Header.Set("Authorization", "Bearer "+s.cfg.OpKey)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("state HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
 // Agent mirrors the relay's /agents entry.
 type Agent struct {
 	Jobname string `json:"jobname"`
 	Label   string `json:"label"`
 	Who     string `json:"who"`
 	Email   string `json:"email"`
+	State   string `json:"state"` // "running" | "idle" (registry lifecycle)
 }
 
 func (s *Server) agentReady(jobname string) (bool, error) {
