@@ -357,24 +357,25 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 	return s.finishResult(res, lines, jobname, j)
 }
 
-// followResumable polls a job with `Job(since)` until it is no longer running. When a poll fails with a
-// transport error it gets a fresh client (via reconnect) and RESUMES from the stored byte offset, so a
-// dropped connection does not lose output or fail the job. It returns the final JobInfo.
+// followResumable waits for a job to finish and returns its final JobInfo, collecting output.
+//
+// = WHY wait=true AND NOT A POLL LOOP ==================================================
+//
+// The agent implements `Job(..., wait=true)` as `<-j.done`: the reply BLOCKS until the job exits, then
+// returns its state + output in one frame. So waiting for a job needs exactly ONE call, not a timer.
+// The previous version ticked every 250ms: with 9 guests in parallel that is ~36 round-trips/s through
+// the relay's single Cloudflare tunnel, which saturated it and made operators reconnect every ~30s
+// (the debian flake). `wait=true` is ZERO traffic while the job runs - the connection just idles.
+//
+// RESUME ON DISCONNECT: `since` is a BYTE OFFSET and idempotent, so if the ws drops mid-wait we redial
+// and reissue `wait=true` FROM THE SAME OFFSET - no output lost, no duplicates, the job keeps running.
+// Give up only after `maxDown` with no successful reply.
+//
+// PAGINATION: one reply carries at most maxJobReply (8 MiB). A finished job with more output reports
+// OutputBytes > printed; we loop (still wait=true, instant once done) from the new offset until drained.
 func followResumable(ctx context.Context, id string, cl *client.Client, printed *int64,
 	emit func(string), reconnect func() (*client.Client, error)) (*agentkitpb.JobInfo, error) {
-	const (
-		// 250ms, not 100ms: every tick is one Job(since) round-trip multiplexed through the relay's
-		// single Cloudflare tunnel. 9 guests polling at 100ms = 90 req/s saturated the tunnel and made
-		// operators reconnect every ~30s; 250ms is still live enough and leaves headroom for parallel runs.
-		tick = 250 * time.Millisecond
-		// 20 minutes: a slow apt/nix install can stall the agent's replies; the job is still running on
-		// the agent, so give it far longer than 8 minutes before declaring it unreachable.
-		maxDown  = 20 * time.Minute
-		retryGap = time.Second
-	)
-	t := time.NewTicker(tick)
-	defer t.Stop()
-
+	const maxDown = 20 * time.Minute
 	var downSince time.Time
 	for {
 		if cerr := ctx.Err(); cerr != nil {
@@ -392,18 +393,19 @@ func followResumable(ctx context.Context, id string, cl *client.Client, printed 
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
-				case <-time.After(retryGap):
+				case <-time.After(time.Second):
 				}
 				continue
 			}
 			cl = ncl
 		}
-		// One poll from the current offset. Bound it so a half-dead socket cannot wedge us forever.
-		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		info, err := cl.Job(pctx, id, *printed, false)
-		cancel()
+		// BLOCK until the job exits (or the ws drops / ctx fires). A live ws stays open for the whole
+		// job; a dead one errors immediately and we reconnect+resume. No artificial short timeout, no tick.
+		info, err := cl.Job(ctx, id, *printed, true)
 		if err != nil {
-			// Transport trouble: drop this client and RESUME from the same offset on a fresh one.
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr // the run deadline / cancellation - a transport error, not this
+			}
 			if downSince.IsZero() {
 				downSince = time.Now()
 			}
@@ -414,23 +416,21 @@ func followResumable(ctx context.Context, id string, cl *client.Client, printed 
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(retryGap):
+			case <-time.After(time.Second):
 			}
 			continue
 		}
-		// Healthy poll: clear the downtime clock.
 		downSince = time.Time{}
 		if info.Output != "" {
 			emit(info.Output)
 			*printed += int64(len(info.Output))
 		}
 		if info.State != "running" {
+			// Done. If there is still output past the 8 MiB reply cap, page the rest out.
+			if info.OutputBytes > *printed {
+				continue
+			}
 			return info, nil
-		}
-		select {
-		case <-ctx.Done():
-			return info, ctx.Err()
-		case <-t.C:
 		}
 	}
 }
