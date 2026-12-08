@@ -1,253 +1,305 @@
 # ghactrl
 
-Drive a GitHub Actions job live from outside it, and publish a service running inside the job.
+Drive a GitHub Actions job **live** from outside it, and publish a service running inside the job.
 
-Three binaries:
+This README is the **end-to-end setup** for using ghactrl as a runner factory with the
+[gha-runner](https://github.com/easydev-org/gha-runner) reusable workflow: fork the repos, create a
+GitHub App, put the secrets on the org, write one `ci.py`, and dispatch.
 
-| binary | where |
-|---|---|
-| `ghactrl-server` | a host you run, reachable from the internet |
-| `ghactrl-agent` | inside a job (the runner-side action downloads it) |
-| `ghactrl-cli` | your machine |
-
-## How it is put together
-
-Two channels, on purpose:
-
-- **Control** — the runner agent **is** an [agentkit](https://github.com/easydev-org/agentkit) server, and
-  the relay is a **dumb byte pump** on this path: it forwards each WebSocket message verbatim and never
-  parses it. The CLI is an agentkit client and talks to the agent **end-to-end**, so every agentkit
-  capability (jobs, files, scripts, env, interfaces) works with no relay change.
-- **Proxy** — the relay terminates public HTTP for `<jobname>.<domain>`, so it owns that path: a public
-  request travels down a separate `role=proxy` WebSocket as an `Http` frame and is answered with
-  `HttpResp` by a service inside the job.
-
-Identity is a plain REST lookup: the agent adopts the dispatch's registered `git user.name/email` by
-fetching `/ident` at start.
-
-**The relay is a switchboard, not a router of routers.** For each `jobname` it holds one operator and one
-agent and forwards bytes between exactly those two — `client → relay → agent`, never via an orchestrator.
-orchd is just another operator client. See **[docs/architecture.md](docs/architecture.md)** for the full
-topology, where each component runs, and the two relay placements (`-mode quick` / `-mode external`).
+> 中文版见 **[README.zh-CN.md](README.zh-CN.md)**。
 
 ---
 
-## Setup
+## Contents
 
-### 1. Run the server
+1. [The model in one picture](#1-the-model-in-one-picture)
+2. [What you need](#2-what-you-need)
+3. [Fork / use the repos](#3-fork--use-the-repos)
+4. [Create a GitHub App (for cross-repo dispatch)](#4-create-a-github-app-for-cross-repo-dispatch)
+5. [Put the App vars + secrets on the org](#5-put-the-app-vars--secrets-on-the-org)
+6. [Run a relay (two modes)](#6-run-a-relay-two-modes)
+7. [A business repo: one `ci.py` + one workflow](#7-a-business-repo-one-cipy--one-workflow)
+8. [Dispatch and watch](#8-dispatch-and-watch)
+9. [The CLI, standalone (live console)](#9-the-cli-standalone-live-console)
+10. [Troubleshooting](#10-troubleshooting)
 
-One binary. Set two environment variables and start it behind any TLS terminator that forwards WebSocket
-and plain HTTP to it:
+---
+
+## 1. The model in one picture
+
+```
+business repo (yours)                    gha-runner (org factory)              child runners
+──────────────────────                   ────────────────────────              ─────────────
+ci.py   (defines every Task)             orchestrate.yml                        console-child.yml
+ci.yml ── uses: .../orchestrate.yml ───▶  • downloads ghactrl-orchd (release)    • checkout + ghactrl action
+            path/entry/targets             • starts a relay + cloudflared tunnel • agent dials the relay
+                                           • dispatches console-child.yml   ───▶ • runs the Python Jobs
+                                             into gha-runner (App token)            the orchestrator drives
+                                           • drives each child the moment it appears
+```
+
+- A **business repo** writes only Python (`ci.py`) and a one-job workflow that calls the reusable
+  `orchestrate.yml`. It writes **no** `actions/checkout`, **no** App-token step, **no** runner labels.
+- **gha-runner** is the org-owned "runner factory": it owns the orchestration (relay, tunnel, dispatch,
+  driving the children).
+- **ghactrl** provides the three binaries: `ghactrl-orchd` (the orchestrator daemon that
+  `orchestrate.yml` downloads), `ghactrl-agent` (inside each child), and `ghactrl-cli` (your machine,
+  for a standalone live console).
+
+Everything that runs is a **Task** made of **Jobs**, and the OSes live in Python (`Task(os="...")`), not
+in YAML.
+
+---
+
+## 2. What you need
+
+| thing | why |
+|---|---|
+| an **org** (or a user) that owns the repos | App install + shared secrets live here |
+| **gha-runner** repo reachable | the reusable workflow body |
+| **ghactrl** releases reachable | `orchestrate.yml` downloads `ghactrl-orchd-<os>-<arch>`; children download `ghactrl-agent-<os>-<arch>` |
+| a **GitHub App** installed on the org | `GITHUB_TOKEN` cannot dispatch to **another** repo; the App mints a short-lived token scoped to `gha-runner` |
+| a **relay** (optional) | `''` = a per-run quick tunnel (simplest); or a shared `wss://` server you run |
+
+> The quick tunnel (`relay: ''`, the default) needs **no** relay host and **no** operator key - perfect
+> for a first run. A shared relay is for watching many runs from one CLI; see [§6](#6-run-a-relay-two-modes).
+
+---
+
+## 3. Fork / use the repos
+
+You do **not** have to fork: `orchestrate.yml@main` and `action@main` reference the public
+`easydev-org` repos directly. To run your **own** version, fork these into your org:
+
+1. **`gha-runner`** — the reusable workflow (`orchestrate.yml`, `console-child.yml`) + the Python SDK
+   (`sdk/gharunner`). Fork it; the workflow hardcodes `FACTORY_REPO: easydev-org/gha-runner` /
+   `repositories: gha-runner` — change those to your fork if you forked.
+2. **`ghactrl`** — the binaries. Either use the released assets (`ghactrl-orchd-*`, `ghactrl-agent-*`)
+   from `easydev-org/ghactrl` releases, or fork + cut your own release (push a `v*` tag; the `release`
+   workflow builds every asset via the Makefile).
+
+A **business repo** then needs exactly two files (see [§7](#7-a-business-repo-one-cipy--one-workflow)).
+
+---
+
+## 4. Create a GitHub App (for cross-repo dispatch)
+
+The orchestrator runs in **your business repo's** workflow, but it must **dispatch a workflow in
+`gha-runner`** (a different repo). The caller's `GITHUB_TOKEN` cannot do that, so we use a GitHub App
+whose token is minted per run and scoped to `gha-runner` only.
+
+1. **Create the App** — org → *Settings → Developer settings → GitHub Apps → New GitHub App*.
+   - Name: e.g. `my-runner-factory`.
+   - Homepage: anything.
+   - **Webhook**: uncheck *Active* (not needed).
+   - **Repository permissions**:
+     - **Actions: Read and write**  ← required (dispatch + cancel child runs, read status)
+     - **Contents: Read-only**      ← the child checks out repos
+     - **Packages: Read and write** ← only if your Jobs push/pull OCI artifacts on ghcr
+   - **Where can this App be installed**: *Only on this account* (your org).
+   - Create.
+2. **Install it** — on the App page: *Install App → Install* on your org; choose **Only select
+   repositories → `gha-runner`** (the App only needs `gha-runner`).
+3. **Note the App ID** — shown at the top of the App page (`App ID: 123456`). This becomes the variable
+   `RUNNERS_APP_ID`.
+4. **Generate a private key** — *App page → Private keys → Generate a private key*. A `.pem` downloads.
+   Its whole contents become the secret `RUNNERS_APP_PRIVATE_KEY`.
+
+> A fine-grained PAT with *Actions: write* on `gha-runner` also works, but the App token auto-rotates and
+> is the recommended path; `orchestrate.yml` uses `actions/create-github-app-token`.
+
+---
+
+## 5. Put the App vars + secrets on the org
+
+Put these at **org level** (so every business repo inherits them) — org → *Settings → Secrets and
+variables → Actions*:
+
+| kind | name | value |
+|---|---|---|
+| **Variable** | `RUNNERS_APP_ID` | the App ID from [§4](#4-create-a-github-app-for-cross-repo-dispatch) (e.g. `123456`) |
+| **Secret** | `RUNNERS_APP_PRIVATE_KEY` | the **entire** `.pem` file contents (including the BEGIN/END lines) |
+| **Secret** *(optional)* | `GHACTRL_OPERATOR_KEY` | only if you use a **shared** relay ([§6](#6-run-a-relay-two-modes)); the relay's operator key |
+
+A business repo calls the workflow with `secrets: inherit`, so it receives these org secrets/vars.
+(If you prefer per-repo scope, add the same names under that repo's *Settings → Secrets and variables*.)
+
+The reusable workflow reads exactly:
+`vars.RUNNERS_APP_ID`, `secrets.RUNNERS_APP_PRIVATE_KEY`, and (optional) `secrets.GHACTRL_OPERATOR_KEY`.
+
+---
+
+## 6. Run a relay (two modes)
+
+The reusable workflow has a `relay` input, which selects one of two placements:
+
+### A. Quick tunnel — `relay: ''` (default, zero infrastructure)
+
+`orchd` starts an **in-process relay** and a `cloudflared` **quick tunnel** for the duration of the run.
+Children dial the public `wss://…trycloudflare.com` URL. No relay host, no operator key, no secrets
+beyond the App. **This is the right choice to start.**
+
+### B. Shared relay — `relay: wss://relay.example.com/ws`
+
+Run a long-lived relay so a **local `ghactrl-cli`** can watch/drive **any** run that uses that relay
+(`ghactrl-cli task watch`, `task logs`, `task ls`). Setup:
 
 ```sh
-export GHACTRL_OPERATOR_KEY=<a long random secret>   # the key the CLI will use
-export GHACTRL_ADDR=wss://relay.example.com/ws       # the public URL runners will dial
+# on a host reachable from the internet, behind TLS that forwards WebSocket + HTTP:
+export GHACTRL_OPERATOR_KEY=<a long random secret>     # the operator key
+export GHACTRL_ADDR=wss://relay.example.com/ws         # the public wss:// runners dial
 ghactrl-server -http :8080
 ```
 
-Optional:
+Then pass `relay: wss://relay.example.com/ws` to the workflow **and** store the same key as the org secret
+`GHACTRL_OPERATOR_KEY` ([§5](#5-put-the-app-vars--secrets-on-the-org)). See
+[`deploy/deploy.sh`](deploy/deploy.sh) for a full systemd + Cloudflare-tunnel deployment, and
+[docs/tunnel-modes.md](docs/tunnel-modes.md) for the topology.
 
-| env | meaning | default |
-|---|---|---|
-| `GHACTRL_SECRET_TTL_MIN` | lifetime of a one-time secret, minutes | `10` |
-| `GHACTRL_MAX_CONNS` | global connection cap | `2000` |
-| `GHACTRL_MAX_PER_IP` | per-IP connection cap | `30` |
+> The relay is **in-memory**: a relay restart drops in-flight consoles. Secrets/jobs/jobnames do not
+> survive it.
 
-### 2. Install the CLI
+---
 
-Download `ghactrl-cli` for your OS/arch from the releases page (or `make build`). Put it on `PATH`,
-then configure it once (stored in `~/.config/ghactrl/config`):
+## 7. A business repo: one `ci.py` + one workflow
 
-```sh
-ghactrl-cli config set server https://relay.example.com
-ghactrl-cli config set github_token ghp_xxx            # needs Actions:write on the target repo
-ghactrl-cli config set name  agent-A
-ghactrl-cli config set email agent-A@users.noreply.github.com
+A business repo has exactly two files:
+
+```
+your-repo/
+├── ci.py                          # THE orchestration: defines every Task; pick a subset per dispatch
+└── .github/workflows/ci.yml       # ONE reusable-workflow call
 ```
 
-Store the operator key (the same `GHACTRL_OPERATOR_KEY` the server has) in `~/.config/ghactrl/key`:
-
-```sh
-mkdir -p ~/.config/ghactrl && printf '%s' '<the key>' > ~/.config/ghactrl/key && chmod 600 ~/.config/ghactrl/key
-```
-
-### 3. Add the action to a workflow
-
-The workflow must be **manual** and declare three inputs. A single job:
+**`.github/workflows/ci.yml`** — the whole workflow:
 
 ```yaml
-name: console
+name: ci
 on:
   workflow_dispatch:
     inputs:
-      jobname: { required: true, type: string }
-      secret:  { required: true, type: string }
-      server:  { required: true, type: string }
-      proxy-target: { required: false, type: string }
+      targets: { description: "all | name | a,b", required: false, default: all }
 
 jobs:
-  console:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: easydev-org/ghactrl/action@main
-        with:
-          release: v0.2.0
-          proxy-target: ${{ inputs.proxy-target }}
-          max-seconds: "3300"    # the step IS the console; it runs in the foreground until this cap
+  ci:
+    # the orchestrator dispatches child runs + may publish to ghcr, so GRANT these
+    # (a called workflow cannot exceed the caller's permissions):
+    permissions:
+      actions: write
+      contents: read
+      packages: write
+    uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main   # or YOUR fork
+    with:
+      path: .          # folder holding ci.py (+ any modules/data it imports)
+      entry: ci.py     # entry script inside `path` (default ci.py)
+      targets: ${{ github.event.inputs.targets || 'all' }}
+      relay: ''        # '' = quick tunnel; or wss://relay.example.com/ws
+    secrets: inherit
+```
+
+**`ci.py`** — declares a `Plan` of `Task`s and runs it. Minimal example:
+
+```python
+from gharunner import AsyncOrchestrator
+from gharunner.plan import Plan, Task, Job
+
+def build_plan() -> Plan:
+    plan = Plan()
+    plan.add(Task("hello", os="ubuntu-latest", jobs=(
+        Job("say", kind="shell", shell="echo hello from $(uname -srm)"),
+    )))
+    # a preset is a named RUN SET you can dispatch by name
+    plan.preset("all", ["hello"])
+    return plan
+
+async def main() -> int:
+    plan = build_plan()
+    async with AsyncOrchestrator.from_env() as o:   # GHA_CONTROL is set by the workflow
+        results = await plan.run(o)                 # targets come from GHA_TARGETS
+    return 0 if all(r.ok for r in results.values()) else 1
+
+if __name__ == "__main__":
+    import asyncio, sys
+    sys.exit(asyncio.run(main()))
+```
+
+See [`gha-runner/examples/business-repo/`](https://github.com/easydev-org/gha-runner/tree/main/examples/business-repo)
+for a runnable pair, and the [`gharunner` SDK](https://github.com/easydev-org/gha-runner/tree/main/sdk/gharunner)
+for the full `Task`/`Job` API (`kind=shell|python|node|pip|docker|oci|file|…`, `needs`, `repeat`,
+`upload`, presets, capabilities).
+
+---
+
+## 8. Dispatch and watch
+
+From the **Actions** tab of your business repo → the `ci` workflow → *Run workflow*, choose `targets`
+(`all`, a preset name, or a task name). Or from the CLI:
+
+```sh
+gh workflow run ci.yml -R your-org/your-repo --ref main -f targets=all
+```
+
+Watch it:
+
+```sh
+# GitHub's own view (works always):
+gh run list -R your-org/your-repo --workflow ci.yml --limit 1
+gh run view <run-id> -R your-org/your-repo --log
+
+# OR, with a SHARED relay (§6B), live from the ghactrl CLI (no waiting for GitHub's job log):
+ghactrl-cli task watch --job <jobname> --server wss://relay.example.com/ws
 ```
 
 ---
 
-## Use
+## 9. The CLI, standalone (live console)
 
-A **console** is a repository that carries ONE small workflow — `checkout` + the ghactrl action, nothing
-else. You copy that workflow into each repo you want to be drivable, dispatch it from the CLI, and drive
-the running job from your machine. It is a **dedicated console workflow**, not a step you drop into an
-existing job: the action runs the agent in the **foreground**, so that step *is* the console and blocks
-for as long as it is open.
-
-### 1. Register an identity (once)
+Separately from the orchestration, ghactrl can drive **one** running job live from your machine — useful
+for a "console" workflow (a dedicated job that is just `checkout` + the ghactrl action).
 
 ```sh
-ghactrl-cli register
-```
+# install the CLI (release asset, or `make build-cli`)
+ghactrl-cli config set server https://relay.example.com
+ghactrl-cli config set github_token ghp_xxx      # Actions:write on the target repo
+ghactrl-cli config set name  agent-A
+ghactrl-cli config set email agent-A@users.noreply.github.com
+mkdir -p ~/.config/ghactrl && printf '%s' '<operator key>' > ~/.config/ghactrl/key && chmod 600 ~/.config/ghactrl/key
 
-The name/email are a display label used for the job's `git user.name`/`user.email`.
-
-### 2. Add the console workflow to a repository
-
-```sh
-cd /path/to/that/repo
-ghactrl-cli install-workflow          # writes .github/workflows/console.yml (checkout + the action)
-git add .github/workflows/console.yml
-git commit -m "add ghactrl console"
-git push
-```
-
-That workflow declares three required dispatch inputs (`jobname`, `secret`, `server`) and two optional
-ones (`os`, `proxy-target`). It must stay exactly like that — see
-[`action/examples/console-one.yml`](action/examples/console-one.yml). The runner is chosen by the `os`
-input, so **one dispatch runs on exactly one runner** (not a matrix).
-
-### 3. Remember it as a target
-
-```sh
+ghactrl-cli register                              # register the display identity (once)
+ghactrl-cli install-workflow                      # writes .github/workflows/console.yml (checkout + action)
 ghactrl-cli target add mysite --repo org/site --workflow console.yml --ref main
-# optionally pin a default runner for that target:
-ghactrl-cli target add mywin  --repo org/site --workflow console.yml --os windows-latest
-```
-
-### 4. Dispatch (one job, one runner)
-
-```sh
-ghactrl-cli dispatch --target mysite --job myjob --user agent-A                 # os defaults
-ghactrl-cli dispatch --target mysite --job myjob --user agent-A --os macos-latest
-ghactrl-cli dispatch --target mysite --job myjob --user agent-A --input key=val  # extra inputs
-```
-
-`dispatch` mints the one-time secret on the server, prints `job=… secret=… addr=… expires=…`, then calls
-GitHub to start the workflow. The `jobname` must be unused (a repeat is refused).
-
-### 5. Drive it from your machine
-
-```sh
-ghactrl-cli operator --job myjob --exec "uname -a"       # Linux/macOS: run and show output
-ghactrl-cli operator --job myjob --exec "systeminfo"      # Windows (cmd syntax)
-ghactrl-cli operator --job myjob                          # interactive
-```
-
-This is the whole point: the operator drives the agent **regardless of the runner's OS or CPU** — Windows,
-macOS (Apple Silicon or Intel) and Linux agents all dial the same server and are driven the same way.
-
-#### Commands are jobs (native async) — the control channel is agentkit
-
-The runner agent **is** an [agentkit](https://github.com/easydev-org/agentkit) server, and the relay
-on this channel is a **dumb byte pump**: the CLI talks to the agent end-to-end, so every agentkit op
-(jobs, files, scripts, env, interfaces) works with no relay change.
-
-Every line is started as a **job**: the agent replies at once with a job id, runs it in its own
-process group, writes its output to a file, and you can read/stop it by id — while it runs or after.
-So a long command, or a `nohup … &` background job, never blocks you and never blocks another command.
-
-```sh
-# start a task and get its id immediately (prints the id on stdout)
-id=$(ghactrl-cli run --job myjob --line "make -j8 2>&1")
-
-# list every job on the job (id, state, exit, pid, command)
+ghactrl-cli dispatch --target mysite --job myjob --user agent-A
+ghactrl-cli operator --job myjob --exec "uname -a"   # run a line, print its output
+ghactrl-cli operator --job myjob                     # interactive
+ghactrl-cli run --job myjob --line "make -j8 2>&1"   # async: prints a job id at once
 ghactrl-cli task ls --job myjob
-#   j1           exited   exit=0    pid=12345  make -j8 2>&1
-
-# read a job's output by id (streams as it grows; prints from the start)
-ghactrl-cli task logs --job myjob --id "$id"
-
-# one-shot state + all output so far (works while running)
-ghactrl-cli task get --job myjob --id "$id"
-
-# stop it (kills the whole process group, children included)
-ghactrl-cli task kill --job myjob --id "$id"
-
-# start and wait in one call (what `operator --exec` does)
-ghactrl-cli run --job myjob --line "df -h" --wait
-
-# run a COMPLETE script (python/node/bash/...), not a shell line:
-ghactrl-cli run --job myjob --lang python3 --file ./check.py --wait
-ghactrl-cli run --job myjob --lang bash --line 'set -e; echo hi' --env TOKEN=abc --wait
+ghactrl-cli task logs --job myjob --id j1
 ```
 
-`operator --exec` is just sugar for `run --wait`, and interactive `operator` starts one job per line
-and prints each result as it finishes — several can run at once.
+The console workflow must declare the dispatch inputs `jobname`, `secret`, `server` (required) and
+`os`, `proxy-target`, `max-runtime` (optional) — see
+[`action/examples/console-one.yml`](action/examples/console-one.yml). The action runs the agent in the
+**foreground**, so that step *is* the console.
 
-Because the control channel is agentkit end-to-end, the agent also exposes agentkit's own operations:
-
-- **Scripts** — `run --lang python3|node|bash|sh|pwsh|powershell|... --file F` (or `--line`) sends a
-  whole program; the agent writes it with the right extension and runs it with that interpreter.
-- **Environment** — `--env K=V` (repeatable) is *added* to the agent's environment (PATH kept).
-- **Files** — small read/write/stat/list/delete/move/copy, and streamed upload/download for large files
-  (chunked, with a `sha256` the agent computes on the way in). See the agentkit client API.
-- **Interfaces** — `net_ifaces` returns every interface and address in one shape on every OS.
-
-### 6. Publish a service running inside the job (optional)
-
-```sh
-ghactrl-cli operator --job myjob --setproxy http://localhost:8080   # -> https://myjob.<visitor-domain>
-ghactrl-cli operator --job myjob --setproxy ""                       # stop publishing
-```
+Full command list is at the bottom of this file.
 
 ---
 
-## Verified on every GitHub-hosted runner family
+## 10. Troubleshooting
 
-The same action, downloaded and run natively, has been driven end-to-end from a local CLI on:
-
-| runner | arch | shell the agent uses |
-|---|---|---|
-| `ubuntu-latest` / `ubuntu-26.04-arm` | amd64 / arm64 | `bash -c` |
-| `windows-latest` / `windows-11-arm` | amd64 / arm64 | `cmd.exe /d /s /c` |
-| `macos-latest` / `macos-26-intel` | arm64 / amd64 | `bash -c` |
-
-Only the agent is platform-specific; its sole difference is the shell it runs an operator's line in.
-(`action.yml` maps `RUNNER_OS=macOS` to the `darwin` asset name, and runs the agent in the foreground so
-no `setsid` is needed.)
-
-On a real `ubuntu-latest` runner, the full flow was driven from a local CLI: a shell command, a Python
-**script** with `--env`, an async job (id returned at once, output tailed by offset), `task ls`, unique
-job ids across separate CLI invocations, and `--setproxy` making a service inside the job answer at
-`https://<jobname>.<visitor-domain>` (HTTP 200).
+| symptom | cause / fix |
+|---|---|
+| `Could not create token: ... app not installed` | the App is not installed on the org, or `RUNNERS_APP_ID` / `RUNNERS_APP_PRIVATE_KEY` are wrong ([§4](#4-create-a-github-app-for-cross-repo-dispatch), [§5](#5-put-the-app-vars--secrets-on-the-org)) |
+| `Resource not accessible by integration` when dispatching the child | the App lacks **Actions: write** on `gha-runner`, or is not scoped to it |
+| `manifest 404` pulling an OCI artifact | the App/repo lacks **Packages** access, or the tag was never published |
+| children never appear | the App token has no access to `gha-runner`, or the child workflow name/ref is wrong |
+| `orchd did not come up` | the `ghactrl_version` release has no `ghactrl-orchd-linux-amd64` asset (check the release) |
+| a run hangs at "spawn/wait" | the App token expired on a very long run — keep runs under ~1h, or split them |
+| `entry 'ci.py' not found` | `path`/`entry` in your `ci.yml` do not point at your `ci.py` |
 
 ---
 
-## Adding a console to a repository
-
-Every repo that should be drivable has ONE small workflow (a **dedicated console workflow**, not a step
-inserted into existing jobs - the step blocks for as long as the console is open). It is just
-`checkout` + the ghactrl action; `ghactrl-cli install-workflow` writes it. The runner is chosen by the
-`os` dispatch input, so one dispatch runs on one runner (not a matrix). See
-[`action/README.md`](action/README.md) and [`action/examples/console-one.yml`](action/examples/console-one.yml).
-
----
-
-## Commands
+## Commands (CLI)
 
 ```
 config set <server|github_token|name|email> <value>
@@ -258,9 +310,9 @@ register [--name N --email E --avatar U]
 install-workflow [--dir REPO] [--name console.yml] [--force]
 dispatch --job J [--user U] [--target T | --repo R --workflow W] [--os LABEL] [--server S] [--token T] [--input K=V ...]
 operator --job J [--exec L] [--setproxy TARGET] [--server S]
-run --job J --line L [--lang LANG --file F | --line L] [--env K=V ...] [--cwd D] [--wait] [--server S]
-                                                          start a job; print its id (async)
-task ls|get|kill|logs --job J [--id ID] [--server S]      inspect/stop a job by id
+run --job J --line L [--lang LANG --file F] [--env K=V ...] [--cwd D] [--wait] [--server S]
+task ls|get|kill|logs --job J [--id ID] [--server S]
+task watch --job <prefix> [--server S]        # live table of child runners + their jobs (shared relay)
 ```
 
 Every flag overrides the config file for that one run.
@@ -269,18 +321,11 @@ Every flag overrides the config file for that one run.
 
 ## Notes
 
-- The `name`/`email` you register are only a **label** used for the job's git authorship and display;
-  anyone who can reach the server may reuse a name. The security boundary is the operator key.
-- The `jobname` must be unused; dispatch refuses a repeat so two consoles cannot collide. It is also the
+- The `name`/`email` you register are only a **label** for the job's git authorship and display; the
+  security boundary is the operator key.
+- A `jobname` must be unused; dispatch refuses a repeat so two consoles cannot collide. It is also the
   public subdomain for the proxy.
-- A dispatch prints the jobname, secret, address and expiry before it calls GitHub, so a failed dispatch
-  does not lose the secret.
-- **Every command is an async job.** Starting a line returns a job id at once; the command runs in its
-  own process group and writes output to a file, so you read it by id (`task logs/get`) and can kill it
-  (`task kill`, which takes the whole process tree) — while it runs or after. Long commands and
-  `nohup … &` background jobs never block the agent or another command: `nohup python3 job.py >log 2>&1 &
-  echo started` returns `started` immediately (output goes to a file, not a pipe, so a background
-  grandchild holding the write end cannot stall it). Job ids are unique across the agent's whole life,
-  so two CLI invocations never collide, and a job survives a reconnect.
-- **The server is in-memory.** Secrets, jobs and the jobname registry live in the relay process; a relay
-  restart drops in-flight consoles (dispatch again with a new jobname).
+- **The relay is in-memory**: secrets, jobs and jobnames live in the relay process; a restart drops
+  in-flight consoles (dispatch again with a new jobname).
+- The orchestration reads **no** long-lived PAT: only the App token (minted per run) + the caller's
+  `GITHUB_TOKEN`.
