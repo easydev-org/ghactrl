@@ -327,27 +327,23 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 			lines = append(lines, ln)
 		}
 	})
-	// CONNECTION BOUNDARY: when the child agent exits right after a job (common: prepare builds, then
-	// the agent finishes), the SHARED operator connection can be torn down mid-Follow and the read
-	// fails with "use of closed network connection" - even though the job exited 0. That is NOT a job
-	// failure. Reconnect and re-read the job's FINAL state + output, and only trust THAT.
+	// CONNECTION BOUNDARY: when a shared operator connection is torn down right as the job ends, the
+	// Follow read can fail even though the job exited 0. Try ONE final non-blocking read of the job's
+	// state on the SAME connection (no drop/redial - closing the shared conn mid-flight causes more
+	// failures). Only if THAT also fails do we report the error.
 	if err != nil {
-		if ncl, cerr := s.reconnect(jobname); cerr == nil {
-			waitCtx, wc := context.WithTimeout(context.Background(), 60*time.Second)
-			finalJ, ferr := ncl.Job(waitCtx, id, 0, true)
-			wc()
-			if ferr == nil && finalJ != nil && finalJ.State != "running" {
-				lines = nil
-				for _, ln := range strings.Split(strings.TrimRight(finalJ.Output, "\n"), "\n") {
-					if ln != "" {
-						lines = append(lines, ln)
-					}
+		waitCtx, wc := context.WithTimeout(context.Background(), 20*time.Second)
+		finalJ, ferr := cl.Job(waitCtx, id, 0, true)
+		wc()
+		if ferr == nil && finalJ != nil && finalJ.State != "running" {
+			lines = nil
+			for _, ln := range strings.Split(strings.TrimRight(finalJ.Output, "\n"), "\n") {
+				if ln != "" {
+					lines = append(lines, ln)
 				}
-				res := &JobResult{JobID: id, Output: lines, Exit: int(finalJ.Exit)}
-				return s.finishResult(res, lines, jobname, finalJ)
 			}
-			// fall through: if we still cannot read it, keep the original error
-			_ = ncl
+			res := &JobResult{JobID: id, Output: lines, Exit: int(finalJ.Exit)}
+			return s.finishResult(res, lines, jobname, finalJ)
 		}
 	}
 	res := &JobResult{JobID: id, Output: lines}
@@ -358,13 +354,6 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 		return res, err
 	}
 	return s.finishResult(res, lines, jobname, j)
-}
-
-// reconnect drops the cached client and dials a fresh one for this jobname (used when a shared
-// connection died at the agent-exit boundary).
-func (s *Server) reconnect(jobname string) (*client.Client, error) {
-	s.dropConn(jobname)
-	return s.conn(jobname)
 }
 
 // finishResult builds the final JobResult: parse RESULT:/stage:/uploaded: lines and collect small
