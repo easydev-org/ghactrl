@@ -327,12 +327,51 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 			lines = append(lines, ln)
 		}
 	})
+	// CONNECTION BOUNDARY: when the child agent exits right after a job (common: prepare builds, then
+	// the agent finishes), the SHARED operator connection can be torn down mid-Follow and the read
+	// fails with "use of closed network connection" - even though the job exited 0. That is NOT a job
+	// failure. Reconnect and re-read the job's FINAL state + output, and only trust THAT.
+	if err != nil {
+		if ncl, cerr := s.reconnect(jobname); cerr == nil {
+			waitCtx, wc := context.WithTimeout(context.Background(), 60*time.Second)
+			finalJ, ferr := ncl.Job(waitCtx, id, 0, true)
+			wc()
+			if ferr == nil && finalJ != nil && finalJ.State != "running" {
+				lines = nil
+				for _, ln := range strings.Split(strings.TrimRight(finalJ.Output, "\n"), "\n") {
+					if ln != "" {
+						lines = append(lines, ln)
+					}
+				}
+				res := &JobResult{JobID: id, Output: lines, Exit: int(finalJ.Exit)}
+				return s.finishResult(res, lines, jobname, finalJ)
+			}
+			// fall through: if we still cannot read it, keep the original error
+			_ = ncl
+		}
+	}
 	res := &JobResult{JobID: id, Output: lines}
 	if j != nil {
 		res.Exit = int(j.Exit)
 	}
 	if err != nil {
 		return res, err
+	}
+	return s.finishResult(res, lines, jobname, j)
+}
+
+// reconnect drops the cached client and dials a fresh one for this jobname (used when a shared
+// connection died at the agent-exit boundary).
+func (s *Server) reconnect(jobname string) (*client.Client, error) {
+	s.dropConn(jobname)
+	return s.conn(jobname)
+}
+
+// finishResult builds the final JobResult: parse RESULT:/stage:/uploaded: lines and collect small
+// artifacts. Shared by the normal and the reconnected paths.
+func (s *Server) finishResult(res *JobResult, lines []string, jobname string, j *agentkitpb.JobInfo) (*JobResult, error) {
+	if j != nil {
+		res.Exit = int(j.Exit)
 	}
 	for _, ln := range lines {
 		t := strings.TrimSpace(ln)
@@ -342,15 +381,14 @@ func (s *Server) Run(ctx context.Context, jobname string, spec JobSpec, timeout 
 		case strings.HasPrefix(t, "stage:"):
 			res.Stages = append(res.Stages, strings.TrimSpace(strings.TrimPrefix(t, "stage:")))
 		case strings.HasPrefix(t, "uploaded:"):
-			// The job pushed a large file to ghcr/a release itself; we only record the URI, never pull it
-			// through the relay.
 			res.Uploaded = append(res.Uploaded, strings.TrimSpace(strings.TrimPrefix(t, "uploaded:")))
 		}
 	}
-
-	// Collect SMALL artifacts declared with "artifact: <path>", but never drag a big file through the
-	// relay: if it is over MaxRelayArtifact, skip it and tell the caller to use uploaded: instead.
 	for _, remote := range parseArtifacts(lines) {
+		cl, err := s.conn(jobname)
+		if err != nil {
+			continue
+		}
 		if sz, ok := s.remoteSize(cl, remote); ok && sz > s.cfg.MaxRelayArtifact {
 			res.Artifacts = append(res.Artifacts, ArtifactInfo{
 				Remote: remote, Bytes: sz, Skipped: true,

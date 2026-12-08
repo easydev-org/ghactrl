@@ -5,8 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -176,6 +178,15 @@ func cmdTask(cfg *config.Config, args []string) {
 			os.Exit(1)
 		}
 		fmt.Fprintf(os.Stderr, "job %s killed\n", *id)
+	case "watch":
+		// watch the WHOLE orch run: every child runner whose jobname starts with --prefix (or --job),
+		// their jobs + state, refreshed. Uses the relay's /probe/workflow aggregate.
+		prefix := *job
+		if prefix == "" {
+			prefix = fs.Arg(0)
+		}
+		require("prefix (--job or --prefix)", prefix)
+		os.Exit(watchWorkflow(srv, prefix, 2*time.Second))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown task subcommand %q\n", sub)
 		os.Exit(2)
@@ -193,6 +204,44 @@ func followJob(c *client.Client, id string) int {
 	}
 	fmt.Fprintf(os.Stderr, "[exit %d]\n", j.Exit)
 	return int(j.Exit)
+}
+
+// watchWorkflow polls /probe/workflow and renders every child runner + its jobs, live, until Ctrl-C.
+func watchWorkflow(srv, prefix string, every time.Duration) int {
+	type runner struct {
+		Jobname string   `json:"jobname"`
+		Label   string   `json:"label"`
+		Jobs    []string `json:"jobs"`
+		Err     string   `json:"error,omitempty"`
+	}
+	type view struct {
+		Runners []runner `json:"runners"`
+	}
+	for {
+		var v view
+		u := httpBase(srv) + "/probe/workflow?prefix=" + url.QueryEscape(prefix)
+		if err := doJSON("GET", u, operatorKey(), nil, &v); err != nil {
+			fmt.Fprintf(os.Stderr, "watch: %v\n", err)
+			return 1
+		}
+		// redraw: clear screen (ANSI) and print a compact table
+		fmt.Print("\033[2J\033[H")
+		fmt.Printf("orch %q  (%d runner(s) online)  %s\n", prefix, len(v.Runners), time.Now().Format("15:04:05"))
+		fmt.Println(strings.Repeat("-", 100))
+		for _, r := range v.Runners {
+			fmt.Printf("%-20s [%s]\n", r.Jobname, r.Label)
+			if r.Err != "" {
+				fmt.Printf("   ! %s\n", r.Err)
+			}
+			for _, ln := range r.Jobs {
+				fmt.Printf("   %s\n", ln)
+			}
+		}
+		if len(v.Runners) == 0 {
+			fmt.Println("   (no child runners online right now)")
+		}
+		time.Sleep(every)
+	}
 }
 
 func printJob(j *agentkitpb.JobInfo) {

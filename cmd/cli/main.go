@@ -66,6 +66,7 @@ func usage() {
   operator --job J [--exec L] [--setproxy TARGET] [--server S]
   run --job J --line L [--cwd D] [--wait]        start a task; print its id (async)
   task ls|get|kill|logs --job J [--id ID]        inspect/stop a task by id
+  task watch --job PREFIX                        live view of a whole orch run (all child runners)
   install-workflow [--dir REPO] [--name console.yml] [--force]   write the console workflow into a repo
 
 Every flag overrides the config file (~/.config/ghactrl/config).`)

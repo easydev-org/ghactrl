@@ -40,6 +40,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -830,6 +831,83 @@ func (rl *Relay) handleProbeJobs(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, 200, map[string]any{"jobname": name, "jobs": jobs})
 }
 
+// /probe/workflow?prefix=P  ->  the progress of ONE orch run across ALL its child runners: every online
+// agent whose jobname starts with P, and for each, its job list (metadata: name/state/exit). This is the
+// "watch the whole workflow" API the CLI polls - it aggregates the per-runner /probe/jobs in one reply.
+func (rl *Relay) handleProbeWorkflow(w http.ResponseWriter, req *http.Request) {
+	if !rl.opAuthorized(req) {
+		http.Error(w, "operator key required", http.StatusUnauthorized)
+		return
+	}
+	prefix := req.URL.Query().Get("prefix")
+	if prefix == "" {
+		http.Error(w, "prefix required", http.StatusBadRequest)
+		return
+	}
+	// collect the online jobnames matching the prefix
+	type runnerJobs struct {
+		Jobname string   `json:"jobname"`
+		Label   string   `json:"label"`
+		Jobs    []string `json:"jobs"` // "id state exit command"
+		Err     string   `json:"error,omitempty"`
+	}
+	rl.mu.Lock()
+	var names []string
+	labels := map[string]string{}
+	for name, j := range rl.jobs {
+		if strings.HasPrefix(name, prefix) {
+			j.mu.Lock()
+			if j.agent != nil {
+				names = append(names, name)
+				labels[name] = j.label
+			}
+			j.mu.Unlock()
+		}
+	}
+	rl.mu.Unlock()
+	sort.Strings(names)
+
+	out := make([]runnerJobs, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			rj := runnerJobs{Jobname: name, Label: labels[name]}
+			cl, raw, err := rl.probeDial(req, name)
+			if err != nil {
+				rj.Err = err.Error()
+				out[i] = rj
+				return
+			}
+			defer raw.Close()
+			defer cl.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			jobs, err := cl.Jobs(ctx)
+			if err != nil {
+				rj.Err = err.Error()
+				out[i] = rj
+				return
+			}
+			for _, jb := range jobs {
+				rj.Jobs = append(rj.Jobs, fmt.Sprintf("%s\t%s\texit=%d\t%s",
+					jb.GetJobId(), jb.GetState(), jb.GetExit(), firstLineOf(jb.GetCommand())))
+			}
+			out[i] = rj
+		}(i, name)
+	}
+	wg.Wait()
+	writeJSON(w, 200, map[string]any{"prefix": prefix, "runners": out})
+}
+
+func firstLineOf(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
 // /probe/job?jobname=J&id=I&since=N  ->  one job's state and output from byte `since` (tail it by
 // advancing since). This is the "see a running step live" API: the agent writes output to a file and
 // serves it by offset, so you read it WHILE the job runs - unlike GitHub Actions' step logs.
@@ -1103,6 +1181,7 @@ func (rl *Relay) Handler() http.Handler {
 	mux.HandleFunc("/ident", rl.handleIdent)
 	mux.HandleFunc("/agents", rl.handleAgents)
 	mux.HandleFunc("/lease", rl.handleLease)
+	mux.HandleFunc("/probe/workflow", rl.handleProbeWorkflow)
 	mux.HandleFunc("/probe/jobs", rl.handleProbeJobs)
 	mux.HandleFunc("/probe/job", rl.handleProbeJob)
 	mux.HandleFunc("/probe/follow", rl.handleProbeFollow)
