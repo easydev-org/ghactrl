@@ -1,0 +1,37 @@
+name: release
+
+# CUT A RELEASE of the ghactrl binaries. Push a tag `vX.Y.Z` and this builds every platform with the
+# Makefile (agent for all runner OS/arch, server/orch/orchd for linux, cli for all) and attaches them
+# to a GitHub Release. This is what makes the A-MODE orchestration possible: orchestrate.yml and
+# console-child.yml DOWNLOAD these prebuilt binaries instead of compiling ghactrl from source on every
+# CI run (no checkout of ghactrl, no setup-go, no go.work interference - faster and more stable).
+#
+# The `ghactrl-orchd-linux-amd64` asset is the long-lived orchestration daemon orchestrate.yml runs.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write   # create the Release and upload assets
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+
+      - name: build all binaries
+        run: make build OUT=dist
+
+      - name: show what was built
+        run: ls -l dist
+
+      - name: publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
