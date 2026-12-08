@@ -66,6 +66,30 @@ inputs:
       macOS); on Windows the workflow's timeout-minutes is the cap.
     required: false
     default: '0'
+  # = THE AGENT'S OWN LIMITS (passed to the binary) ==================================
+  # These were REFERENCED in the run script but never DECLARED, so every caller passing them got the
+  # "Unexpected input(s)" warning and the values were silently dropped. A long build then died on the
+  # bare `max-seconds` timeout with no -max-runtime/-max-downtime in effect. They are now real inputs.
+  label:
+    description: "the runner's own label reported to the relay (e.g. its OS); the SDK can pick agents by it."
+    required: false
+    default: ''
+  max-runtime:
+    description: >-
+      The agent's own self-exit budget in SECONDS (0 = no self-exit; the workflow timeout-minutes is
+      then the only cap). Must comfortably exceed the longest single job this child will run.
+    required: false
+    default: '0'
+  max-downtime:
+    description: >-
+      How long the agent may be DISCONNECTED from the relay (seconds) before it gives up and exits
+      (0 = retry forever). Raise it to tolerate a relay restart or a long network blink.
+    required: false
+    default: '60'
+  sudo:
+    description: "run the agent, and every job it spawns, as root via `sudo -E` (unix, not already root)."
+    required: false
+    default: 'false'
 
 runs:
   using: 'composite'
