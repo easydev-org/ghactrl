@@ -525,18 +525,27 @@ func (s *Server) PutTree(ctx context.Context, jobname string, files map[string][
 	if err != nil {
 		return err
 	}
-	wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if err := cl.Ping(wctx); err != nil {
-		return fmt.Errorf("ping: %w", err)
+	// Per-write timeout, NOT one shared budget: a large tree is many writes, and a
+	// single slow write must not exhaust a whole-tree deadline (MEASURED: a 280-file
+	// upload hit 'context deadline exceeded' on the last file under a shared 5-min
+	// ctx). A fresh short timeout per file keeps each write independent, with a
+	// liveness ping up front.
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	pErr := cl.Ping(pctx)
+	cancel()
+	if pErr != nil {
+		return fmt.Errorf("ping: %w", pErr)
 	}
 	for path, data := range files {
 		mode := uint32(0o644)
 		if strings.HasSuffix(path, ".sh") || strings.HasSuffix(path, ".py") {
 			mode = 0o755
 		}
-		if err := cl.Write(wctx, path, data, mode); err != nil {
-			return fmt.Errorf("write %s: %w", path, err)
+		wctx, wcancel := context.WithTimeout(ctx, 60*time.Second)
+		werr := cl.Write(wctx, path, data, mode)
+		wcancel()
+		if werr != nil {
+			return fmt.Errorf("write %s: %w", path, werr)
 		}
 	}
 	return nil
