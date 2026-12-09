@@ -13,6 +13,7 @@ jobs:
     permissions:
       actions: write     # dispatch child runs in gha-runner
       contents: read
+      packages: write    # orchestrate.yml declares it (called workflow can't exceed the caller)
     uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
     with:
       path: .
