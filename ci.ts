@@ -8,6 +8,10 @@
 // `runIfOrchestrated` (via runPlan when GHA_CONTROL set) fans the guests out to child runners.
 import { plan, core, runPlan } from "easy-action-engine";
 
+// Cap concurrent child runners for the fan-out (6-OS e2e-all): draining in waves avoids the runner-quota
+// stampede where queued children never become ready ('fetch failed'). Overridable by the real env.
+process.env.EAE_MAX_RUNNERS ??= process.env.EAE_LOCAL ? "0" : "2";
+
 // A shell snippet that builds the three binaries for THIS runner into ./bin (used by the e2e driver).
 const BUILD_THREE = [
   "set -euo pipefail",
