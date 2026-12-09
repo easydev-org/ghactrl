@@ -1,66 +1,37 @@
 name: orch-fanout
 
-# DEMO: one orchestrator job fans out to child runners WITHOUT matrix and WITHOUT a permanently
-# deployed relay. The orchestrator starts the relay in-process, opens a cloudflared QUICK TUNNEL
-# (no account, no domain) to expose it, dispatches one child run per target OS, and drives EACH CHILD
-# THE MOMENT IT APPEARS. A child that cannot start (quota/queue) is simply one that never shows up;
-# the others are unaffected.
-#
-# Requires: `permissions: actions: write` (workflow_dispatch is one of the events a job's GITHUB_TOKEN
-# may create). The child workflow is console-child.yml.
-
+# DEMO: one orchestrator run fans out to child runners WITHOUT matrix and WITHOUT a standing relay. It
+# runs the eae plan `orch.ts` on THIS runner (EAE_LOCAL=1): install cloudflared, build ghactrl-orch, then
+# run it in the foreground — it starts a relay + quick tunnel, dispatches one child (console-child.yml) per
+# target OS, and drives each as it appears.
 on:
   workflow_dispatch:
     inputs:
-      targets:
-        description: "comma-separated runner labels to fan out to"
-        required: false
-        default: "ubuntu-latest,windows-latest"
-      command:
-        description: "shell command to run on every child"
-        required: false
-        default: "uname -a || ver"
+      targets: { description: "comma-separated runner labels", required: false, default: "ubuntu-26.04,windows-latest" }
+      command: { description: "shell command on every child", required: false, default: "uname -a || ver" }
 
 permissions:
-  actions: write      # REQUIRED: lets this job dispatch the child workflow
+  actions: write
   contents: read
 
 jobs:
   orchestrate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
-
-      - name: install cloudflared (quick tunnel binary)
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /tmp/cloudflared
-
-      - name: build the orchestrator
-        run: CGO_ENABLED=0 go build -o /tmp/ghactrl-orch ./cmd/orch
-
-      - name: fan out (relay + quick tunnel + dispatch + drive each child as it appears)
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the fan-out plan (orch.ts)
         env:
+          EAE_LOCAL: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
           TARGETS: ${{ inputs.targets }}
           COMMAND: ${{ inputs.command }}
-        run: |
-          set -euo pipefail
-          args=( -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME"
-                 -cloudflared /tmp/cloudflared -command "$COMMAND" )
-          IFS=',' read -ra ts <<< "$TARGETS"
-          for t in "${ts[@]}"; do args+=( -target "$(echo "$t" | xargs)" ); done
-          /tmp/ghactrl-orch "${args[@]}" | tee /tmp/orch.out
-
-      - name: upload report
+        run: npx tsx orch.ts
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: orch-report
-          path: orch-report.json
+        with: { name: orch-report, path: orch-report.json }

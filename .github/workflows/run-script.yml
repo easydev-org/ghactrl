@@ -1,95 +1,40 @@
 name: run-script
 
-# THE RUNNERS REPO ENTRYPOINT. A business repo's `easydev-org/ghactrl/action/run` action dispatches THIS
-# workflow with a base64 script and the target OSes. Everything about starting runners - the relay, the
-# quick tunnel, the per-OS child dispatch, minting each child's URL+secret, driving each child as it
-# appears - happens HERE and only here. The caller only sends a script.
-
+# THE RUNNERS REPO ENTRYPOINT. A business repo's ghactrl action dispatches THIS workflow with a base64
+# script + target OSes. It runs the same fan-out plan `orch.ts` (EAE_LOCAL=1): build ghactrl-orch, run it
+# in the foreground — relay + quick tunnel + per-OS child dispatch + drive each child. SCRIPT_B64 mode.
 on:
   workflow_dispatch:
     inputs:
-      script_b64:
-        description: "base64 of the script to run on every child"
-        required: true
-        type: string
-      lang:
-        description: "interpreter (python3, node, bash, ...)"
-        required: false
-        type: string
-        default: python3
-      targets:
-        description: "comma-separated runner labels to fan out to"
-        required: false
-        type: string
-        default: ubuntu-latest
-      command:
-        description: "alternative to a script: a shell command to run on every child"
-        required: false
-        type: string
-        default: ''
+      script_b64: { description: "base64 of the script", required: true, type: string }
+      lang: { description: "interpreter (python3, node, bash, ...)", required: false, type: string, default: python3 }
+      targets: { description: "comma-separated runner labels", required: false, type: string, default: ubuntu-26.04 }
+      command: { description: "alternative to a script: a shell command", required: false, type: string, default: '' }
 
 permissions:
-  actions: write      # REQUIRED: dispatch the per-OS child workflow in THIS repo (same repo: GITHUB_TOKEN is enough)
+  actions: write
   contents: read
 
 jobs:
   orchestrate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
-
-      - name: install cloudflared (quick tunnel)
-        run: |
-          set -euo pipefail
-          curl -fsSL -o /tmp/cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /tmp/cloudflared
-
-      - name: build the orchestrator
-        run: CGO_ENABLED=0 go build -o /tmp/ghactrl-orch ./cmd/orch
-
-      - name: decode the script
-        id: script
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the fan-out plan (orch.ts)
         env:
-          SCRIPT_B64: ${{ inputs.script_b64 }}
-          LANG: ${{ inputs.lang }}
-        run: |
-          set -euo pipefail
-          case "$LANG" in
-            python*) ext=py ;; python3) ext=py ;; node|javascript|js) ext=mjs ;;
-            bash|sh) ext=sh ;; pwsh|powershell) ext=ps1 ;; *) ext=txt ;;
-          esac
-          mkdir -p "$RUNNER_TEMP/job"
-          printf '%s' "$SCRIPT_B64" | base64 -d > "$RUNNER_TEMP/job/main.$ext"
-          echo "script bytes: $(wc -c < "$RUNNER_TEMP/job/main.$ext")"
-          echo "path=$RUNNER_TEMP/job/main.$ext" >> "$GITHUB_OUTPUT"
-
-      - name: fan out and drive the children
-        env:
+          EAE_LOCAL: "1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
           TARGETS: ${{ inputs.targets }}
-          LANG: ${{ inputs.lang }}
           COMMAND: ${{ inputs.command }}
-          SCRIPT_PATH: ${{ steps.script.outputs.path }}
-        run: |
-          set -euo pipefail
-          args=( -repo "$GITHUB_REPOSITORY" -workflow console-child.yml -ref "$GITHUB_REF_NAME"
-                 -cloudflared /tmp/cloudflared )
-          if [ -n "${COMMAND:-}" ]; then
-            args+=( -command "$COMMAND" )
-          else
-            args+=( -script-file "$SCRIPT_PATH" -script-lang "$LANG" )
-          fi
-          IFS=',' read -ra ts <<< "$TARGETS"
-          for t in "${ts[@]}"; do args+=( -target "$(echo "$t" | xargs)" ); done
-          /tmp/ghactrl-orch "${args[@]}" | tee /tmp/orch.out
-
+          SCRIPT_B64: ${{ inputs.script_b64 }}
+          LANG_: ${{ inputs.lang }}
+        run: npx tsx orch.ts
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: orch-report
-          path: orch-report.json
+        with: { name: orch-report, path: orch-report.json }

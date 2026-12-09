@@ -1,49 +1,38 @@
 name: console-one
 
-# THE CANONICAL CONSOLE WORKFLOW. Copy this file into any repository that should be drivable from outside.
-# It does ONE thing: check out, then start the ghactrl agent in the FOREGROUND (the step IS the console,
-# so it blocks until the job ends - identical on Linux, macOS and Windows). Nothing else runs here.
-#
-# The runner label comes from a DISPATCH INPUT, so one dispatch runs on exactly ONE runner (not a 6-way
-# matrix). A local `ghactrl-cli operator --job <jobname>` drives it.
-
+# THE CANONICAL CONSOLE WORKFLOW. Copy into any repo that should be drivable from outside. It runs the
+# eae plan `console.ts` on THIS runner: it downloads ghactrl-agent and runs it in the FOREGROUND via
+# `run.resident` — the step IS the console, blocking for the job, so an operator can drive it / publish
+# a local service. One dispatch = one runner (the `os` input); nothing else runs.
 on:
   workflow_dispatch:
     inputs:
-      os:
-        description: "the runner label (exactly one runner); defaults to ubuntu-latest"
-        required: false
-        type: string
-        default: ubuntu-latest
-      jobname:
-        description: "console name (required by the action)"
-        required: true
-        type: string
-      secret:
-        description: "one-time secret (minted by ghactrl-cli dispatch)"
-        required: true
-        type: string
-      server:
-        description: "wss://<relay>/ws"
-        required: true
-        type: string
-      proxy-target:
-        description: "optional local service to publish, e.g. http://localhost:8080"
-        required: false
-        type: string
+      os: { description: "runner label (one runner)", required: false, type: string, default: ubuntu-26.04 }
+      jobname: { description: "console name (required)", required: true, type: string }
+      secret: { description: "one-time secret", required: true, type: string }
+      server: { description: "wss://<relay>/ws", required: true, type: string }
+      proxy-target: { description: "optional local service to publish", required: false, type: string }
+      max-seconds: { description: "foreground cap (s)", required: false, type: string, default: "3300" }
 
 permissions:
-  contents: write   # the console may commit+push; drop it if this repo should be read-only
+  contents: write
 
 jobs:
   console:
     runs-on: ${{ inputs.os }}
-    name: ${{ inputs.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: easydev-org/ghactrl/action@main
-        with:
-          release: v0.2.0
-          proxy-target: ${{ inputs.proxy-target }}
-          max-seconds: "3300"   # foreground cap; ends ~5 min before the job timeout
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the console plan (console.ts) — foreground agent
+        env:
+          EAE_LOCAL: "1"
+          CONSOLE_OS: ${{ inputs.os }}
+          CONSOLE_JOBNAME: ${{ inputs.jobname }}
+          CONSOLE_SECRET: ${{ inputs.secret }}
+          CONSOLE_SERVER: ${{ inputs.server }}
+          CONSOLE_PROXY: ${{ inputs.proxy-target }}
+          CONSOLE_MAX_SECONDS: ${{ inputs.max-seconds }}
+        run: npx tsx console.ts

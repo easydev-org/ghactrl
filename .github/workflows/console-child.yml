@@ -1,21 +1,19 @@
 name: console-child
 
-# The CHILD runner for orch-fanout.yml. It is an ordinary console workflow - checkout + the ghactrl
-# action - PLUS a label and a max-runtime so the job ends cleanly on its own. It is dispatched BY the
-# orchestrator (not by hand), with jobname/secret/server as inputs plus `os` picking this runner.
-#
-# The agent dials the orchestrator's temporary relay (through its cloudflared quick tunnel) and waits
-# to be driven. `max-runtime` guarantees the job does not hang if the orchestrator goes away.
-
+# The CHILD runner for orch-fanout/run-script. Dispatched by the orchestrator (not by hand) with
+# jobname/secret/server + an `os` label + max-runtime. It runs the SAME console plan (console.ts): the
+# agent dials the orchestrator's relay and waits to be driven; `max-runtime` bounds it so the job ends
+# cleanly even if the orchestrator disappears.
 on:
   workflow_dispatch:
     inputs:
-      os:               { required: false, type: string, default: ubuntu-latest }
-      jobname:          { required: true,  type: string }
-      secret:           { required: true,  type: string }
-      server:           { required: true,  type: string }
-      proxy-target:     { required: false, type: string }
-      max-runtime:      { required: false, type: string, default: "300" }
+      os: { required: false, type: string, default: ubuntu-26.04 }
+      jobname: { required: true, type: string }
+      secret: { required: true, type: string }
+      server: { required: true, type: string }
+      proxy-target: { required: false, type: string }
+      max-runtime: { required: false, type: string, default: "300" }
+      max-seconds: { required: false, type: string, default: "660" }
 
 permissions:
   contents: read
@@ -27,10 +25,18 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: easydev-org/ghactrl/action@main
-        with:
-          release: v0.1.0
-          proxy-target: ${{ inputs.proxy-target }}
-          label: ${{ inputs.os }}
-          max-runtime: ${{ inputs.max-runtime }}   # self-exit after this many seconds (bounded)
-          max-seconds: "660"
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the console plan (console.ts) — foreground agent
+        env:
+          EAE_LOCAL: "1"
+          CONSOLE_OS: ${{ inputs.os }}
+          CONSOLE_LABEL: ${{ inputs.os }}
+          CONSOLE_JOBNAME: ${{ inputs.jobname }}
+          CONSOLE_SECRET: ${{ inputs.secret }}
+          CONSOLE_SERVER: ${{ inputs.server }}
+          CONSOLE_PROXY: ${{ inputs.proxy-target }}
+          CONSOLE_MAX_RUNTIME: ${{ inputs.max-runtime }}
+          CONSOLE_MAX_SECONDS: ${{ inputs.max-seconds }}
+        run: npx tsx console.ts

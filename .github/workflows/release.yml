@@ -1,37 +1,29 @@
 name: release
 
-# CUT A RELEASE of the ghactrl binaries. Push a tag `vX.Y.Z` and this builds every platform with the
-# Makefile (agent for all runner OS/arch, server/orch/orchd for linux, cli for all) and attaches them
-# to a GitHub Release. This is what makes the A-MODE orchestration possible: orchestrate.yml and
-# console-child.yml DOWNLOAD these prebuilt binaries instead of compiling ghactrl from source on every
-# CI run (no checkout of ghactrl, no setup-go, no go.work interference - faster and more stable).
-#
-# The `ghactrl-orchd-linux-amd64` asset is the long-lived orchestration daemon orchestrate.yml runs.
-
+# CUT A RELEASE of the ghactrl binaries. Push a tag vX.Y.Z → run the eae plan `release.ts` on THIS runner
+# (EAE_LOCAL=1): build every platform with the Makefile, create the release, and attach dist/*. These
+# prebuilt binaries are what orchestrate.yml / console download instead of compiling from source.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write   # create the Release and upload assets
+  contents: write
 
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+  release:
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with: { go-version: 'stable' }
-
-      - name: build all binaries
-        run: make build OUT=dist
-
-      - name: show what was built
-        run: ls -l dist
-
-      - name: publish the release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
-          generate_release_notes: true
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the release plan (release.ts)
+        env:
+          EAE_LOCAL: "1"
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx tsx release.ts

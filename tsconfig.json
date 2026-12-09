@@ -5,5 +5,5 @@
     "types": ["node"], "typeRoots": ["../ghactrl-ci/node_modules/@types"], "baseUrl": ".",
     "paths": { "easy-action-engine": ["../ghactrl-ci/src/index.ts"] }
   },
-  "include": ["ci.ts"]
+  "include": ["ci.ts", "console.ts", "orch.ts", "release.ts"]
 }
