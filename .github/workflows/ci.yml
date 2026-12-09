@@ -23,5 +23,6 @@ jobs:
       - name: run the plan (ci.ts) on this runner
         env:
           EAE_LOCAL: "1"
+          GHA_TARGETS: e2e
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx tsx ci.ts
