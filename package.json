@@ -1,0 +1,8 @@
+{
+  "name": "ghactrl",
+  "private": true,
+  "type": "module",
+  "description": "ghactrl CI is easy-action-engine plans (ci.ts).",
+  "dependencies": { "easy-action-engine": "github:easydev-org/easy-action-engine" },
+  "devDependencies": { "tsx": "^4.19.0", "typescript": "^5.6.0" }
+}

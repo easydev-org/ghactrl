@@ -1,0 +1,27 @@
+name: ci
+
+# ghactrl's build+e2e is an easy-action-engine PLAN (ci.ts), run HERE on this runner (EAE_LOCAL=1):
+# build the three binaries, then run the Go cross-platform e2e driver (server+agent+cli on 127.0.0.1).
+# Edit ci.ts to change what runs.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: 'stable' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: npm install --silent --no-save easy-action-engine@github:easydev-org/easy-action-engine tsx >/dev/null 2>&1
+      - name: run the plan (ci.ts) on this runner
+        env:
+          EAE_LOCAL: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx tsx ci.ts
