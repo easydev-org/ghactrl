@@ -12,9 +12,20 @@ import { plan, core, runPlan } from "easy-action-engine";
 // stampede where queued children never become ready ('fetch failed'). Overridable by the real env.
 process.env.EAE_MAX_RUNNERS ??= process.env.EAE_LOCAL ? "0" : "2";
 
+// Locate the ghactrl source root (the dir containing go.mod + cmd/). On the e2e runner the plan runs from
+// the caller checkout (cwd); on an orchd CHILD the factory checks ghactrl out under ./ghactrl, and the
+// agent's cwd is the factory workspace — so search a few candidates instead of assuming cwd.
+const FIND_SRC = `src="."
+for c in "$PWD" "$PWD/ghactrl" "$PWD/../ghactrl" "." "./ghactrl"; do
+  if [ -f "$c/go.mod" ] && [ -d "$c/cmd/server" ]; then src="$c"; break; fi
+done
+echo "ghactrl source: $src"
+cd "$src"`;
+
 // A shell snippet that builds the three binaries for THIS runner into ./bin (used by the e2e driver).
 const BUILD_THREE = [
   "set -euo pipefail",
+  FIND_SRC,
   'ext=""; [ "$(go env GOOS)" = windows ] && ext=".exe"',
   "mkdir -p bin",
   'for b in server agent cli; do CGO_ENABLED=0 go build -o "bin/ghactrl-$b$ext" "./cmd/$b"; done',
@@ -24,6 +35,7 @@ const BUILD_THREE = [
 // Runs the Go e2e driver on THIS runner (builds driver, executes it). Proves the whole loop locally.
 const RUN_DRIVER = [
   "set -euo pipefail",
+  FIND_SRC,
   'ext=""; [ "$(go env GOOS)" = windows ] && ext=".exe"',
   'go build -o "bin/drive$ext" ./e2e/drive',
   'GHACTRL_BIN="$PWD/bin" "bin/drive$ext"',
