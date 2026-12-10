@@ -11,6 +11,9 @@ import { plan, core, runPlan } from "easy-action-engine";
 // Cap concurrent child runners for the fan-out (6-OS e2e-all): draining in waves avoids the runner-quota
 // stampede where queued children never become ready ('fetch failed'). Overridable by the real env.
 process.env.EAE_MAX_RUNNERS ??= process.env.EAE_LOCAL ? "0" : "2";
+// No need to ship the whole ghactrl tree to each child: the factory's console-child already checks ghactrl
+// out (FIND_SRC cds into ./ghactrl). Uploading the full repo over the relay is slow and times out.
+if (!process.env.EAE_LOCAL) process.env.EAE_NO_UPLOAD ??= "1";
 
 // Locate the ghactrl source root (the dir containing go.mod + cmd/). On the e2e runner the plan runs from
 // the caller checkout (cwd); on an orchd CHILD the factory checks ghactrl out under ./ghactrl, and the
