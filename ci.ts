@@ -22,23 +22,19 @@ done
 echo "ghactrl source: $src"
 cd "$src"`;
 
-// A shell snippet that builds the three binaries for THIS runner into ./bin (used by the e2e driver).
-const BUILD_THREE = [
+// Build the three binaries AND run the e2e driver in ONE shell so `cd "$src"` persists across both — two
+// separate steps each start a fresh shell and could pick different `src` dirs (the bug that made the driver
+// look in a bin/ that the build never wrote to). GHACTRL_BIN is the ABSOLUTE dir the build used.
+const BUILD_AND_E2E = [
   "set -euo pipefail",
   FIND_SRC,
+  'src="$PWD"',
   'ext=""; [ "$(go env GOOS)" = windows ] && ext=".exe"',
   "mkdir -p bin",
   'for b in server agent cli; do CGO_ENABLED=0 go build -o "bin/ghactrl-$b$ext" "./cmd/$b"; done',
   "ls -l bin",
-].join("\n");
-
-// Runs the Go e2e driver on THIS runner (builds driver, executes it). Proves the whole loop locally.
-const RUN_DRIVER = [
-  "set -euo pipefail",
-  FIND_SRC,
-  'ext=""; [ "$(go env GOOS)" = windows ] && ext=".exe"',
   'go build -o "bin/drive$ext" ./e2e/drive',
-  'GHACTRL_BIN="$PWD/bin" "bin/drive$ext"',
+  'GHACTRL_BIN="$src/bin" "./bin/drive$ext"',
 ].join("\n");
 
 const p = plan("ghactrl")
@@ -46,23 +42,22 @@ const p = plan("ghactrl")
   // e2e: build + run the cross-platform driver on the current Linux runner.
   .guest("e2e", "ubuntu-26.04")
     .build()
-      .step(core.sh({ run: BUILD_THREE }))
-      .step(core.sh({ run: RUN_DRIVER }))
+      .step(core.sh({ run: BUILD_AND_E2E }))
 
   // e2e-all: one guest per hosted runner family; each guest runs the SAME build+driver ON ITS OWN runner.
   // Under orchd these become independent children (different `runs-on` labels); locally `e2e-all` isn't run.
   .guest("e2e-ubuntu-amd64", "ubuntu-26.04").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
   .guest("e2e-ubuntu-arm64", "ubuntu-26.04-arm").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
   .guest("e2e-windows-amd64", "windows-latest").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
   .guest("e2e-windows-arm64", "windows-11-arm").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
   .guest("e2e-macos-arm64", "macos-latest").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
   .guest("e2e-macos-intel", "macos-26-intel").build()
-    .step(core.sh({ run: BUILD_THREE })).step(core.sh({ run: RUN_DRIVER }))
+    .step(core.sh({ run: BUILD_AND_E2E }))
 
   .preset("e2e", ["e2e"])
   .preset("e2e-all", ["e2e-ubuntu-amd64", "e2e-ubuntu-arm64", "e2e-windows-amd64", "e2e-windows-arm64", "e2e-macos-arm64", "e2e-macos-intel"]);
