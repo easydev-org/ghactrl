@@ -19,4 +19,8 @@ jobs:
       path: .
       entry: ci.ts
       targets: e2e-all
+      # Use our SHARED relay instead of a per-run Cloudflare quick tunnel (which is rate-limited → 429,
+      # the cause of earlier 'fetch failed'). Children dial wss://relay.fenjin.org/ws and the orchestrator
+      # drives them over that relay. GHACTRL_OPERATOR_KEY (org secret) authenticates the orchestrator.
+      relay: wss://relay.fenjin.org/ws
     secrets: inherit
